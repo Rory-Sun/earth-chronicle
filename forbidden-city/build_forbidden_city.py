@@ -131,11 +131,16 @@ def noise_mix(mat, c1, c2, scale, detail=4.0, bump=0.0, coord="Object"):
         nt.links.new(bn.outputs["Normal"], p.inputs["Normal"])
     return mat
 
+COAT_ROUGH = float(arg("--coatrough", 0.32))
 def tile_material(name, c1, c2, rough=0.3, coat=0.5):
     """琉璃瓦：RoofingTiles014A 的位移/粗糙度提供筒瓦起伏，颜色按 c1~c2 染色；屋面 UV 让瓦垄顺坡。"""
     m = principled(name, c1, rough=rough, coat=coat)
     nt = m.node_tree
     pbs = nt.nodes["Principled BSDF"]
+    # 釉面（清漆层）的粗糙度：默认 0.03 接近镜面，而清漆层不吃凹凸贴图。屋面是平板时没有哪一面正好对着太阳，看不出问题；
+    # 换成曲面以后总有一小片的朝向把太阳反射进镜头，成了一根过曝的白针。瓦面有瓦垄起伏，高光本该是一片柔和的光泽
+    if "Coat Roughness" in pbs.inputs:
+        pbs.inputs["Coat Roughness"].default_value = COAT_ROUGH
     SC = 0.38
     col = tex_node(nt, "RoofingTiles014A", "Color", SC, 'UV', noncolor=False)
     disp = tex_node(nt, "RoofingTiles014A", "Displacement", SC, 'UV')
@@ -428,9 +433,91 @@ def eave_loop(w, d, z, curl):
     return [(-hw, -hd, z + curl), (0, -hd, z), (hw, -hd, z + curl), (hw, 0, z),
             (hw, hd, z + curl), (0, hd, z), (-hw, hd, z + curl), (-hw, 0, z)]
 
+CURVED_MIN = 4.0      # 屋顶短边不小于这个数的殿宇用曲面屋顶；小廊庑、门房拉近了也看不出差别，保持三点檐口（网页模型不白白变大）
+N_CURVED = [0, 0]     # [曲面屋顶数, 旧式屋顶数]
+
+def curved_roof(b, cx, cy, z, w, d, ux, uy, rise, mat, t=0.13):
+    """矩形平面的曲面屋顶。檐口半宽 w/2、d/2；上沿半宽 ux、uy（uy = 0 是庑殿顶的正脊，ux = uy = 0 是攒尖，
+    都不为 0 是重檐的下檐）。檐口每边分段：越靠近屋角抬得越高（起翘）、伸得越远（出翘），按三次方收在角上，中段平直；
+    屋面自檐口到上沿分排，中间下凹（举折）。垂脊跟着曲面走，大殿的垂脊下段有一排脊兽；檐底青绿，檐口一圈深色。
+    官式建筑的翘角比南方的平缓，起翘取短边的 8.5%（真实比例更小，微缩模型里要略夸张才读得出来）。返回四条垂脊的顶点（给正脊、正吻用）。"""
+    hw, hd = w / 2, d / 2
+    short = min(w, d)
+    big = short >= 6.0
+    seg, rows = (8, 4) if big else (6, 3)
+    curl, flare, sag = 0.085 * short, 0.04 * short, 0.14
+    n = 4 * seg
+    def pt(k, i, r):
+        sg = -1.0 + 2.0 * i / seg
+        a = abs(sg) ** 3
+        v = r / rows
+        # 起翘、出翘只留在檐口附近，往上按平方消失：翘角是檐口的事，屋面上半截应当是平顺的
+        fade = (1 - v) ** 2
+        fl = flare * a * fade
+        e = ((sg * hw, -hd), (hw, sg * hd), (-sg * hw, hd), (-hw, -sg * hd))[k]
+        o = ((sg * fl, -fl), (fl, sg * fl), (-sg * fl, fl), (-fl, -sg * fl))[k]
+        u = ((sg * ux, -uy), (ux, sg * uy), (-sg * ux, uy), (-ux, -sg * uy))[k]
+        x, y = e[0] + (u[0] - e[0]) * v + o[0], e[1] + (u[1] - e[1]) * v + o[1]
+        zz = z + curl * a * fade + rise * v - sag * rise * math.sin(math.pi * v)
+        along = (x, y, -x, -y)[k]
+        return (cx + x, cy + y, zz), (along, 1.7 * (z + rise * v))
+    top = [pt(k, i, r)[0] for r in range(rows + 1) for k in range(4) for i in range(seg)]
+    def vid(r, j):
+        return r * n + (j % n)
+    faces, uvs = [], []
+    for r in range(rows):
+        for k in range(4):
+            for i in range(seg):
+                j = k * seg + i
+                q = [(vid(r, j), pt(k, i, r)), (vid(r, j + 1), pt(k, i + 1, r)), (vid(r + 1, j + 1), pt(k, i + 1, r + 1)), (vid(r + 1, j), pt(k, i, r + 1))]
+                # 上沿收成一个点（山面、攒尖）时这一格是三角形：去掉重合的顶点
+                keep_q = [q[0]]
+                for item in q[1:]:
+                    if all(math.dist(item[1][0], kq[1][0]) > 1e-6 for kq in keep_q):
+                        keep_q.append(item)
+                if len(keep_q) < 3:
+                    continue
+                faces.append(tuple(i_ for (i_, _) in keep_q))
+                uvs.append([p_[1] for (_, p_) in keep_q])
+    b.add(top, faces, mat, uvs=uvs)
+    bot = [(x, y, zz - t) for (x, y, zz) in top]
+    b.add(bot, [tuple(reversed(f)) for f in faces], EAVE)                       # 檐底：青绿彩画的椽望
+    ring = top[:n] + bot[:n]
+    b.add(ring, [(j, n + j, n + (j + 1) % n, (j + 1) % n) for j in range(n)], RIDGE)   # 檐口
+    rt = 0.10 if big else 0.075
+    ends = []
+    for k in range(4):                                                          # 垂脊
+        pts = [top[vid(r, k * seg)] for r in range(rows + 1)]
+        for a_, b_ in zip(pts[:-1], pts[1:]):
+            rod(b, a_, b_, rt, RIDGE, lift=0.015)
+        ends.append(pts[-1])
+        c0, c1 = mathutils.Vector(pts[0]), mathutils.Vector(pts[1])
+        if big:                                                                 # 脊兽：垂脊下段一排小兽，最前面是仙人
+            dv = (c1 - c0)
+            L = dv.length
+            for q_ in range(5):
+                p_ = c0 + dv * ((0.10 + 0.17 * q_) / max(L, 1e-6) * min(L, 1.0))
+                hq = 0.13 + 0.015 * q_
+                box(b, p_.x, p_.y, p_.z + rt * 1.6, 0.09, 0.09, hq, RIDGE)
+    return ends
+
 def hip_roof(b, cx, cy, z, w, d, h, mat=GOLD, ridge=0.55, curl=0.16, ridge_beam=True):
-    outer = [(x + cx, y + cy, zz) for (x, y, zz) in eave_loop(w, d, z, curl)]
     rw = w / 2 * ridge
+    if min(w, d) >= CURVED_MIN:
+        N_CURVED[0] += 1
+        curved_roof(b, cx, cy, z, w, d, rw, 0.0, h, mat)
+        if ridge_beam:
+            if rw > 1e-6:                                                    # 正脊、两端的正吻（吻身 + 向内卷的吻尾）
+                box(b, cx, cy, z + h - 0.08, rw * 2 + 0.3, 0.24, 0.26, RIDGE)
+                for sx in (-1, 1):
+                    box(b, cx + sx * (rw + 0.1), cy, z + h + 0.1, 0.3, 0.28, 0.42, RIDGE)
+                    box(b, cx + sx * (rw - 0.02), cy, z + h + 0.44, 0.22, 0.2, 0.16, RIDGE)
+            else:                                                           # 攒尖：宝顶
+                box(b, cx, cy, z + h - 0.05, 0.3, 0.3, 0.3, RIDGE)       # 和旧屋顶同样大小：做大了金属反光是一根白刺
+                prism(b, cx, cy, z + h + 0.2, 0.12, 0.35, FINIAL)
+        return
+    N_CURVED[1] += 1
+    outer = [(x + cx, y + cy, zz) for (x, y, zz) in eave_loop(w, d, z, curl)]
     upper = [(cx - rw, cy, z + h), (cx + rw, cy, z + h)]
     faces = [(0, 1, 8), (1, 2, 9), (2, 3, 9), (3, 4, 9), (4, 5, 9), (5, 6, 8), (6, 7, 8), (7, 0, 8)]
     if rw > 1e-6:
@@ -449,6 +536,11 @@ def hip_roof(b, cx, cy, z, w, d, h, mat=GOLD, ridge=0.55, curl=0.16, ridge_beam=
             prism(b, cx, cy, z + h + 0.2, 0.12, 0.35, FINIAL)
 
 def skirt_roof(b, cx, cy, z, w, d, inset, rise, mat=GOLD, curl=0.16):
+    if min(w, d) >= CURVED_MIN:
+        N_CURVED[0] += 1
+        curved_roof(b, cx, cy, z, w, d, w / 2 - inset, d / 2 - inset, rise, mat)
+        return
+    N_CURVED[1] += 1
     outer = [(x + cx, y + cy, zz) for (x, y, zz) in eave_loop(w, d, z, curl)]
     wi, di = w / 2 - inset, d / 2 - inset
     upper = [(cx - wi, cy - di, z + rise), (cx + wi, cy - di, z + rise),
@@ -1642,6 +1734,7 @@ for (ax, ay, bx, by) in ((_X0 - _OFF, _Y0 - _OFF, _X1 + _OFF, _Y0 - _OFF), (_X1 
 print(f"[fc] moat willows: {_n}")
 setup_camera_lights()
 print(f"[fc] scene built in {time.time() - t0:.1f}s, objects={len(COL.objects)}, trees={len(TREES)}")
+print(f"[fc] roofs: curved={N_CURVED[0]}, plain={N_CURVED[1]}")
 if "--export-glb" in argv:
     # 网页版：导出 glb + scene.json（见 tools/diorama_export.py），不渲染
     sys.path.insert(0, os.path.normpath(os.path.join(HERE, "..", "tools")))

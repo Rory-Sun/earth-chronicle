@@ -446,6 +446,45 @@ _col = mul_color(nt, _col, map_range(nt, _ps.outputs["Z"], 0.55, 1.0, 0.0, 0.5))
 nt.links.new(_col, _p.inputs["Base Color"])
 tex_bump(nt, _d, 1.0, 0.35)
 
+# 石矶的岩块（crag()）：底色来自岩石贴图，每块的深浅、冷暖写在逐顶点属性 rockc 里；
+# 雨水顺着岩面淌下来的暗痕、朝上的面长的苔和草、贴水一截的湿色，由材质按位置和朝向加
+CRAG = principled("CragRock", (0.60, 0.57, 0.52), rough=0.92, bevel=0)
+nt = CRAG.node_tree
+_p = nt.nodes["Principled BSDF"]
+_CRK = arg3("--crag", "2.85,2.65,2.35")
+_c = tex_node(nt, "Rock051", "Color", 0.55, 'Object', noncolor=False)
+_d = tex_node(nt, "Rock051", "Displacement", 0.55, 'Object')
+_at = nt.nodes.new("ShaderNodeAttribute"); _at.attribute_name = "rockc"
+_col = mul_color(nt, _c.outputs["Color"], rgb(nt, _CRK))               # 贴图本身很暗
+_col = mul_color(nt, _col, _at.outputs["Color"])
+_smp = nt.nodes.new("ShaderNodeMapping")
+_smp.inputs["Scale"].default_value = (1.7, 1.7, 0.13)                   # 竖向拉长的噪波：雨痕
+nt.links.new(texcoord(nt).outputs["Object"], _smp.inputs["Vector"])
+_sn = nt.nodes.new("ShaderNodeTexNoise")
+_sn.inputs["Scale"].default_value = 1.0; _sn.inputs["Detail"].default_value = 5.0
+nt.links.new(_smp.outputs["Vector"], _sn.inputs["Vector"])
+_stk = map_range(nt, _sn.outputs["Fac"], 0.55, 1.0, 0.36, 0.50); _stk.node.clamp = True
+_col = mul_color(nt, _col, _stk)
+_ln = noise(nt, 2.6, 5.0)                                               # 地衣一样的浅斑
+_lk = map_range(nt, _ln.outputs["Fac"], 1.0, 1.22, 0.60, 0.72); _lk.node.clamp = True
+_col = mul_color(nt, _col, _lk)
+_geo = nt.nodes.new("ShaderNodeNewGeometry")
+_gs = nt.nodes.new("ShaderNodeSeparateXYZ")
+nt.links.new(_geo.outputs["True Normal"], _gs.inputs["Vector"])
+_mn = noise(nt, 0.9, 4.0)
+_moss = mul_color(nt, rgb(nt, (0.15, 0.21, 0.09)), map_range(nt, _mn.outputs["Fac"], 0.7, 1.35))
+_mf = nt.nodes.new("ShaderNodeMath"); _mf.operation = 'MULTIPLY'
+_mz = map_range(nt, _gs.outputs["Z"], 0.0, 1.0, 0.55, 0.85); _mz.node.clamp = True
+_mq = map_range(nt, _mn.outputs["Fac"], 0.0, 1.0, 0.44, 0.60); _mq.node.clamp = True    # 苔成片，不是每个台阶都绿
+nt.links.new(_mz, _mf.inputs[0]); nt.links.new(_mq, _mf.inputs[1])
+_col = mix_rgb(nt, _col, _moss, _mf.outputs[0], 'MIX')
+_ps = nt.nodes.new("ShaderNodeSeparateXYZ")
+nt.links.new(texcoord(nt).outputs["Object"], _ps.inputs["Vector"])
+_wet = map_range(nt, _ps.outputs["Z"], 0.50, 1.0, 0.05, 0.70); _wet.node.clamp = True
+_col = mul_color(nt, _col, _wet)
+nt.links.new(_col, _p.inputs["Base Color"])
+tex_bump(nt, _d, 1.0, 0.22)
+
 for _m in list(bpy.data.materials):
     add_fog(_m)
 
@@ -777,6 +816,7 @@ def surface(x, y):
 # ----------------------------------------------------------------------------- 岛屿地形 + 切面 + 江面
 ISL = (-104.0, -84.0, 86.0, 80.0)
 E_SUP = 0.6
+GSTEP = 0.75 if WEB else 0.5              # 地形网格的格距（网页版放粗一档）；crag() 也要用它算出网格真正的表面
 def isl_rho(x, y):
     x0, y0, x1, y1 = ISL
     cx, cy, hw, hd = (x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0) / 2, (y1 - y0) / 2
@@ -808,7 +848,7 @@ def island():
     t0 = time.time()
     b = B("Island")
     x0, y0, x1, y1 = ISL
-    gstep = 0.75 if WEB else 0.5                                 # 网页版地形放粗一档
+    gstep = GSTEP
     verts, kinds, faces = _clipped_grid(x0, y0, x1, y1, gstep, terrain_geo)
     off = len(b.v)
     b.v.extend(verts)
@@ -3609,6 +3649,367 @@ def urban_fill():
           f"parcels {n_kind}, groves {len(groves)}, new plants {N_PLANTS - np0}")
     random.setstate(st)
 
+# ----------------------------------------------------------------------------- 石矶的岩壁：一块一块垒起来的层状岩
+CRAG_Q = {}      # crag() 留给 tower_hill() 的查询：把岩壁上的灌木、小松推到岩块的表面上
+def crag():
+    """石矶四周的岩壁。
+    原来岩壁就是地形网格本身：高度场在陡坡上一格宽、两三格高，贴图被拉成竖条，
+    加上按距离起伏的那一点错落，放大了看是一张编织物一样的格子，没有一块像石头的面。
+    高度场做不了近乎直立的岩面，所以这里另外包一层岩块：
+      - 岩层：一层层略微倾斜的层面，厚的两个多单位，薄的三四十厘米（沙盘尺度），厚薄混着来；
+      - 节理：几条贯通上下的主节理把岩壁分成段，每层里再按层厚切成块，节理略斜，上下层错缝；
+      - 岩块：每块是一个独立的小棱柱，正面直立或略后仰，各自凸出的深浅不同，棱角削掉一圈，有的缺一个角；
+        块顶是台阶一样的小平台，上一层比下一层收进去一点。
+    岩块一律贴在地形网格的外面（按网格真正的表面量，不按地形函数：两者在崖脚能差出半格），
+    四周和顶底往里收到地形里面，所以块与块之间、块与山体之间没有缝。原来的地形网格不动。
+    崖脚再撒一圈大小不一的落石。全部用自己的随机数。"""
+    t0 = time.time()
+    R = random.Random(4107)
+    X0, X1, Y0, Y1 = HILL_BOX
+    LIP = TIER_A - 2.6                                            # 岩壁顶：挡墙脚下那一圈平台的高度
+    RC = 3.0                                                      # 四个拐角在展开长度里各占四分之一圆（名义半径）
+    QA = math.pi / 2 * RC
+    SEG = (X1 - X0, QA, Y1 - Y0, QA, X1 - X0, QA, Y1 - Y0, QA)    # 南、东南角、东、东北角、北、西北角、西、西南角
+    S0 = [sum(SEG[:k]) for k in range(8)]
+    PER = sum(SEG)
+    CORNER = {1: (X1, Y0, -math.pi / 2), 3: (X1, Y1, 0.0), 5: (X0, Y1, math.pi / 2), 7: (X0, Y0, math.pi)}
+    def contour(s, d):
+        """沿挡墙外皮逆时针走了 s、再往外 d 的点。"""
+        s %= PER
+        k = 0
+        while k < 7 and s > SEG[k]:
+            s -= SEG[k]; k += 1
+        if k == 0:
+            return X0 + s, Y0 - d
+        if k == 2:
+            return X1 + d, Y0 + s
+        if k == 4:
+            return X1 - s, Y1 + d
+        if k == 6:
+            return X0 - d, Y1 - s
+        cx, cy, a0 = CORNER[k]
+        a = a0 + s / QA * math.pi / 2
+        return cx + d * math.cos(a), cy + d * math.sin(a)
+    def locate(x, y):
+        """contour 的反函数：(s, d)。"""
+        if X0 <= x <= X1 and y <= Y0:
+            return x - X0, Y0 - y
+        if x >= X1 and Y0 <= y <= Y1:
+            return S0[2] + y - Y0, x - X1
+        if X0 <= x <= X1 and y >= Y1:
+            return S0[4] + X1 - x, y - Y1
+        if x <= X0 and Y0 <= y <= Y1:
+            return S0[6] + Y1 - y, X0 - x
+        k = 1 if (x > X1 and y < Y0) else (3 if (x > X1) else (5 if y > Y1 else 7))
+        cx, cy, a0 = CORNER[k]
+        fr = ((math.atan2(y - cy, x - cx) - a0) % (2 * math.pi)) / (math.pi / 2)
+        return S0[k] + min(1.0, fr) * QA, math.hypot(x - cx, y - cy)
+    # ---- 地形网格真正的表面（和 island() 同一套格点）
+    gx0, gy0 = ISL[0], ISL[1]
+    nxg, nyg = int(math.ceil((ISL[2] - ISL[0]) / GSTEP)) + 1, int(math.ceil((ISL[3] - ISL[1]) / GSTEP)) + 1
+    sxg, syg = (ISL[2] - ISL[0]) / (nxg - 1), (ISL[3] - ISL[1]) / (nyg - 1)
+    node = {}
+    def nz(i, j):
+        q = node.get((i, j))
+        if q is None:
+            q = node[(i, j)] = terrain_geo(gx0 + i * sxg, gy0 + j * syg)[0]
+        return q
+    def mesh_top(x, y):
+        fx, fy = (x - gx0) / sxg, (y - gy0) / syg
+        i, j = int(math.floor(fx)), int(math.floor(fy))
+        u, v = fx - i, fy - j
+        a, bq, c, d = nz(i, j), nz(i + 1, j), nz(i + 1, j + 1), nz(i, j + 1)
+        # 一个四边形沿哪条对角线剖成两个三角形说不准：两种剖法里取高的
+        z1 = (a + (bq - a) * u + (c - bq) * v) if u >= v else (a + (c - d) * u + (d - a) * v)
+        z2 = (a + (bq - a) * u + (d - a) * v) if u + v <= 1.0 else (c + (d - c) * (1 - u) + (bq - c) * (1 - v))
+        return max(z1, z2)
+    # ---- 每隔 DS 量一条剖面：岩壁在各个高度离挡墙多远（DT）、崖脚多高（FOOT）、块底埋到多深（FOOTC）
+    NS = int(round(PER / 0.25)); DS = PER / NS
+    ZB, DZ = -1.2, 0.2
+    NZ = int((LIP + 1.2 - ZB) / DZ) + 2
+    DT, FOOT, FOOTC, OK = [], [], [], []
+    for i in range(NS):
+        s = i * DS
+        prof = []
+        d = 0.3
+        while d <= 7.6:
+            prof.append((d, mesh_top(*contour(s, d)))); d += 0.05
+        started, kf = False, None
+        for k in range(3, len(prof) - 3):
+            sl = (prof[k - 3][1] - prof[k + 3][1]) / 0.3
+            if not started:
+                started = sl > 2.0
+            elif sl < 0.9:
+                kf = k; break
+        if not started:
+            DT.append([1.0] * NZ); FOOT.append(LIP); FOOTC.append(LIP); OK.append(False)
+            continue
+        if kf is None:
+            kf = len(prof) - 1
+        dfoot, zfoot = prof[kf]
+        row, last = [], dfoot
+        for j in range(NZ):
+            zt = ZB + j * DZ
+            if zt <= zfoot:
+                q = dfoot + 0.25 * (zfoot - zt)
+            else:
+                q = max((dd for dd, zz in prof[:kf + 1] if zz >= zt), default=None)
+                if q is None:
+                    q = last                                      # 岩壁顶以上：沿用最上面一档
+            row.append(q); last = q
+        DT.append(row); FOOT.append(zfoot)
+        FOOTC.append(max(-1.1, min(zz for dd, zz in prof[kf:] if dd <= dfoot + 1.8) - 0.3))
+        OK.append(abs(prof[4][1] - LIP) < 0.25 and LIP - zfoot > 0.9)
+    def _it(s):
+        fs = (s % PER) / DS
+        i = int(fs)
+        return i % NS, (i + 1) % NS, fs - i
+    def Db(s, z):
+        i, i2, u = _it(s)
+        fz = min(max((z - ZB) / DZ, 0.0), NZ - 1.001)
+        j = int(fz); v = fz - j
+        return (DT[i][j] * (1 - v) + DT[i][j + 1] * v) * (1 - u) + (DT[i2][j] * (1 - v) + DT[i2][j + 1] * v) * u
+    def footc(s):
+        i, i2, u = _it(s)
+        return min(FOOTC[i], FOOTC[i2])
+    def ok(s):
+        i, i2, u = _it(s)
+        return OK[i] and OK[i2]
+    def dip(s):
+        """层面的高低：岩层往东、往北抬起来，再带一点起伏。"""
+        x, y = contour(s, 2.0)
+        return 0.10 * (x - 12.0) + 0.06 * (y + 6.0) + 0.12 * math.sin(0.33 * s + 1.3)
+    def rise(s):
+        return -0.08 + 0.4 * vnoise(s * 0.9 + 5.0, 2.5) ** 1.5    # 岩壁顶参差不齐，有的地方高出平台一截
+    def large(s, z):
+        return 0.8 * smooth01((fbm(s * 0.17 + 3.1, z * 0.06 + 1.7, 3) - 0.32) / 0.36)   # 大的凸凹：扶壁和凹槽
+    def cl(z, lc, fc):
+        if z > lc - 0.35:
+            z = lc                                                # 离顶不到一小截的并到顶上，不留薄片
+        return max(z, fc)
+    V, F, C, BL = [], [], [], []
+    stat = [0, 0]
+    def block(sLb, sLt, sRb, sRt, w0, w1, tone, warm, gl):
+        r1, r2, r3, r4, r5, r6, r7 = (R.random() for _ in range(7))
+        tw = [R.uniform(-0.07, 0.07) for _ in range(4)]
+        T = w1 - w0
+        wid = (sRb + sRt - sLb - sLt) / 2
+        sc = (sLb + sLt + sRb + sRt) / 4
+        if wid < 0.12 or not ok(sc):
+            return
+        hs = []
+        for a in (0.0, 0.5, 1.0):
+            s = (sLb + sLt) / 2 + ((sRb + sRt) / 2 - (sLb + sLt) / 2) * a
+            dp, lc, fc = dip(s), LIP + rise(s), footc(s)
+            hs.append(cl(w1 + dp, lc, fc) - cl(w0 + dp, lc, fc))
+        if max(hs) < 0.08:
+            return
+        off0 = 0.14 + 0.52 * r1 ** 1.5 + (0.30 if r2 < 0.07 else 0.0) - gl
+        if r2 > 0.93:
+            off0 = 0.06                                           # 掉了一块留下的凹龛
+        off0 = max(0.05, off0)
+        kv = 0.5 + 0.5 * r3                                       # 正面有多直立（1 = 直上直下，0 = 顺着山坡）
+        ch = min(0.16, 0.2 * min(wid, T)) * (0.5 + 0.9 * r4)      # 削棱的宽度
+        corner = int(r5 / 0.1) if r5 < 0.4 else -1                # 缺角
+        chip = 0.12 + 0.25 * r6
+        CA, CB = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))[max(0, corner)]
+        LG = [large(sLb, w0 + dip(sLb)) + tw[0], large(sRb, w0 + dip(sRb)) + tw[1],
+              large(sRt, w1 + dip(sRt)) + tw[2], large(sLt, w1 + dip(sLt)) + tw[3]]
+        if WEB:
+            A = [0.0, 0.5, 1.0] if wid > 1.7 else [0.0, 1.0]
+            Bv = [0.0, 0.5, 1.0] if T > 1.7 else [0.0, 1.0]
+        else:
+            ca, cb = ch / wid, ch / T
+            na, nb = max(1, int((wid - 2 * ch) / 0.33)), max(1, int((T - 2 * ch) / 0.33))
+            A = [0.0] + [ca + (1 - 2 * ca) * i / na for i in range(na + 1)] + [1.0]
+            Bv = [0.0] + [cb + (1 - 2 * cb) * i / nb for i in range(nb + 1)] + [1.0]
+        k = tone * (0.86 + 0.26 * r7) * (0.92 + 0.3 * (off0 - 0.14)) * (1.0 - 0.5 * min(1.0, gl / 0.5))
+        col = (k * (1.0 + 0.05 * warm), k, k * (1.0 - 0.10 * warm))
+        def pt(a, bb, edge):
+            sl, sr = sLb + (sLt - sLb) * bb, sRb + (sRt - sRb) * bb
+            s = sl + (sr - sl) * a
+            dp, lc, fc = dip(s), LIP + rise(s), footc(s)
+            zlo, zhi = cl(w0 + dp, lc, fc), cl(w1 + dp, lc, fc)
+            z = zlo + (zhi - zlo) * bb
+            base = Db(s, z)
+            d = (1 - kv) * base + kv * Db(s, zlo) + off0 + (LG[0] * (1 - a) + LG[1] * a) * (1 - bb) + (LG[3] * (1 - a) + LG[2] * a) * bb
+            d += 0.07 * (fbm(s * 2.1 + 9.0, z * 2.1, 2) - 0.5)
+            if edge and not WEB:
+                d -= ch * (0.55 + 0.6 * vnoise(s * 7.3, z * 7.3))
+            if corner >= 0:
+                d -= chip * max(0.0, 1.0 - math.hypot((a - CA) * wid, (bb - CB) * T) / (0.5 * min(wid, T)))
+            d = max(d, base + 0.04)
+            deep = 0.12 if z >= lc - 1e-6 else base - 0.35        # 顶上一排一直收到挡墙脚下
+            return s, z, d, min(deep, d - 0.2)
+        na, nb = len(A), len(Bv)
+        v0 = len(V)
+        info = {}
+        for j, bb in enumerate(Bv):
+            for i, a in enumerate(A):
+                edge = i in (0, na - 1) or j in (0, nb - 1)
+                s, z, d, deep = pt(a, bb, edge)
+                x, y = contour(s, d)
+                V.append((x, y, z))
+                C.append(tuple(c * (0.72 if (edge and not WEB) else 1.0) for c in col))
+                if edge:
+                    info[(i, j)] = (s, z, deep)
+        for j in range(nb - 1):
+            for i in range(na - 1):
+                a_ = v0 + j * na + i
+                F.append((a_, a_ + 1, a_ + na + 1, a_ + na))
+        # 四周和顶底往里收：沿边界逆时针走一圈，每个点配一个埋在山体里的点
+        loop = [(i, 0) for i in range(na)] + [(na - 1, j) for j in range(1, nb)] \
+             + [(i, nb - 1) for i in range(na - 2, -1, -1)] + [(0, j) for j in range(nb - 2, 0, -1)]
+        d0 = len(V)
+        for (i, j) in loop:
+            s, z, deep = info[(i, j)]
+            x, y = contour(s, deep)
+            V.append((x, y, z)); C.append(tuple(c * 0.45 for c in col))
+        n = len(loop)
+        for q in range(n):
+            (i, j), (i2, j2) = loop[q], loop[(q + 1) % n]
+            F.append((v0 + j * na + i, d0 + q, d0 + (q + 1) % n, v0 + j2 * na + i2))
+        BL.append((sLb, sLt, sRb, sRt, w0, w1, off0 + sum(LG) / 4, kv))
+        stat[0] += 1
+    # ---- 岩层（自下而上）：厚、中、薄混着来，不连着出两层厚的；少数几层是发暗发红的铁质层
+    beds, w, big = [], -4.4, False
+    while w < LIP + 3.6:
+        r = R.random()
+        if r < 0.22 and not big:
+            t, big = R.uniform(1.5, 2.5), True
+        elif r < 0.60:
+            t, big = R.uniform(0.7, 1.3), False
+        else:
+            t, big = R.uniform(0.35, 0.7), False
+        tone, warm = R.uniform(0.84, 1.12), R.random()
+        if R.random() < 0.16:
+            tone, warm = tone * 0.72, 1.3
+        beds.append((w, w + t, tone, warm)); w += t
+    # ---- 岩壁露出来的两段：东南角到蛇山接上来的地方；东北角经北面、西面到南面台地的西端。
+    # 东面是蛇山的坡，南面中段是石砌的台地，都没有岩壁
+    SPANS = ((S0[0] + TIER_X[1] - X0 + 0.1, 50.5), (62.5, PER + TIER_X[0] - X0 - 0.1))
+    for (sa, sb) in SPANS:
+        ms = [sa]
+        while sb - ms[-1] > 6.5:
+            ms.append(ms[-1] + R.uniform(2.4, 6.0))
+        ms.append(sb)
+        ml = [0.0] + [R.uniform(-0.10, 0.10) for _ in ms[1:-1]] + [0.0]                       # 主节理略斜
+        mg = [0.0] + [(R.uniform(0.2, 0.5) if R.random() < 0.45 else 0.0) for _ in ms[1:-1]] + [0.0]   # 有的主节理是一道凹槽
+        for m in range(len(ms) - 1):
+            # 每一段里层面略有出入：有的相邻两层并成一层，层面上下错动一点。
+            # 不这样的话每条层面都从头贯到尾，岩壁是一摞整齐的横条
+            bm, q = [], 0
+            while q < len(beds):
+                w0, w1, tone, warm = beds[q]
+                if q + 1 < len(beds) and R.random() < 0.3 and beds[q + 1][1] - w0 < 2.9:
+                    w1 = beds[q + 1][1]; q += 1
+                bm.append([w0, w1, tone * R.uniform(0.94, 1.06), warm]); q += 1
+            for q in range(len(bm) - 1):
+                lim = 0.25 * min(bm[q][1] - bm[q][0], bm[q + 1][1] - bm[q + 1][0])
+                j = max(-lim, min(lim, R.uniform(-0.16, 0.16)))
+                bm[q][1] += j; bm[q + 1][0] += j
+            for (w0, w1, tone, warm) in bm:
+                T = w1 - w0
+                Lb, Lt = ms[m] + ml[m] * (w0 - 5.0), ms[m] + ml[m] * (w1 - 5.0)
+                Rb, Rt = ms[m + 1] + ml[m + 1] * (w0 - 5.0), ms[m + 1] + ml[m + 1] * (w1 - 5.0)
+                Wm = (Rb + Rt - Lb - Lt) / 2
+                n = max(1, int(round(Wm / min(3.8, max(0.55, T * R.uniform(0.9, 2.6))))))
+                cuts = [0.0] + [(i + R.uniform(-0.3, 0.3)) / n for i in range(1, n)] + [1.0]
+                lim = 0.28 * Wm / n
+                sh = [0.0] + [max(-lim, min(lim, R.uniform(-0.18, 0.18) * T / 2)) for _ in range(1, n)] + [0.0]
+                for i in range(n):
+                    eLb, eLt = Lb + (Rb - Lb) * cuts[i] - sh[i], Lt + (Rt - Lt) * cuts[i] + sh[i]
+                    eRb, eRt = Lb + (Rb - Lb) * cuts[i + 1] - sh[i + 1], Lt + (Rt - Lt) * cuts[i + 1] + sh[i + 1]
+                    mid = (eLb + eLt + eRb + eRt) / 4
+                    gl = mg[m] * math.exp(-((mid - (Lb + Lt) / 2) / 0.7) ** 2) + mg[m + 1] * math.exp(-(((Rb + Rt) / 2 - mid) / 0.7) ** 2)
+                    rs, ra, rb = R.random(), R.uniform(0.3, 0.45), R.uniform(0.55, 0.7)
+                    fr = [0.0, 1.0]
+                    if T > 0.9 and rs < 0.18:                     # 一块里再裂成两三片
+                        fr = [0.0, (ra + rb) / 2, 1.0] if rs < 0.11 else [0.0, ra, rb, 1.0]
+                    for q in range(len(fr) - 1):
+                        f0, f1 = fr[q], fr[q + 1]
+                        block(eLb + (eLt - eLb) * f0, eLb + (eLt - eLb) * f1, eRb + (eRt - eRb) * f0, eRb + (eRt - eRb) * f1,
+                              w0 + T * f0, w0 + T * f1, tone, warm, gl)
+    # ---- 崖脚的落石：压扁的圆角方块，随机削几刀
+    def boulder(cx, cy, cz, rr, seed):
+        Rb_ = random.Random(seed)
+        n = 1 if WEB else 3
+        rad = (rr * Rb_.uniform(0.85, 1.3), rr * Rb_.uniform(0.65, 1.0), rr * Rb_.uniform(0.45, 0.8))
+        ang, tilt = Rb_.uniform(0, math.pi), Rb_.uniform(-0.25, 0.25)
+        cuts = []
+        for _ in range(3):
+            u = mathutils.Vector((Rb_.uniform(-1, 1), Rb_.uniform(-1, 1), Rb_.uniform(-0.2, 1))).normalized()
+            cuts.append((u, Rb_.uniform(0.5, 0.82)))
+        k = Rb_.uniform(0.78, 1.1)
+        warm = Rb_.random()
+        col = (k * (1.0 + 0.05 * warm), k, k * (1.0 - 0.10 * warm))
+        rot = mathutils.Euler((tilt, 0.0, ang)).to_matrix()
+        idx = {}
+        def vid(i, j, kk):
+            q = idx.get((i, j, kk))
+            if q is None:
+                p = mathutils.Vector((2.0 * i / n - 1.0, 2.0 * j / n - 1.0, 2.0 * kk / n - 1.0))
+                p /= (abs(p.x) ** 3.5 + abs(p.y) ** 3.5 + abs(p.z) ** 3.5) ** (1 / 3.5)
+                for (u, h) in cuts:
+                    e = p.dot(u) - h
+                    if e > 0:
+                        p -= u * e
+                p *= 1.0 + Rb_.uniform(-0.06, 0.06)
+                p = rot @ mathutils.Vector((p.x * rad[0], p.y * rad[1], p.z * rad[2]))
+                q = idx[(i, j, kk)] = len(V)
+                V.append((cx + p.x, cy + p.y, cz + p.z)); C.append(col)
+            return q
+        for a_ in range(n):
+            for b_ in range(n):
+                F.append((vid(n, a_, b_), vid(n, a_ + 1, b_), vid(n, a_ + 1, b_ + 1), vid(n, a_, b_ + 1)))
+                F.append((vid(0, a_, b_), vid(0, a_, b_ + 1), vid(0, a_ + 1, b_ + 1), vid(0, a_ + 1, b_)))
+                F.append((vid(a_, n, b_), vid(a_, n, b_ + 1), vid(a_ + 1, n, b_ + 1), vid(a_ + 1, n, b_)))
+                F.append((vid(a_, 0, b_), vid(a_ + 1, 0, b_), vid(a_ + 1, 0, b_ + 1), vid(a_, 0, b_ + 1)))
+                F.append((vid(a_, b_, n), vid(a_ + 1, b_, n), vid(a_ + 1, b_ + 1, n), vid(a_, b_ + 1, n)))
+                F.append((vid(a_, b_, 0), vid(a_, b_ + 1, 0), vid(a_ + 1, b_ + 1, 0), vid(a_ + 1, b_, 0)))
+        stat[1] += 1
+    for (sa, sb) in SPANS:
+        s = sa + 0.3
+        while s < sb - 0.6:
+            s += R.uniform(0.25, 1.5)
+            rr = 0.15 + 0.5 * R.random() ** 2.4                   # 多数是小石头，偶尔一块大的
+            far = R.uniform(0.5, 1.8) if R.random() < 0.3 else 0.0
+            dd = R.uniform(0.2, 0.8) + 0.5 * rr + far
+            seed = R.randrange(1 << 30)
+            if not ok(s):
+                continue
+            i, i2, u = _it(s)
+            x, y = contour(s, Db(s, FOOT[i] + 0.2) + 0.55 + dd)
+            z = mesh_top(x, y)
+            so, off = bridge_so(x, y)
+            if z < -0.4 or (abs(off) < 2.6 and -52.0 < so < 12.0) or (TIER_X[0] - 0.3 < x < TIER_X[1] + 0.3 and y < Y0):
+                continue
+            boulder(x, y, z + 0.12 * rr, rr, seed)
+    b = B("Crag")
+    b.add(V, F, CRAG)
+    ob = b.build()
+    if WEB:
+        # 网页导出时存成向量：存成颜色属性的话，glTF 导出器会把它当成顶点色导出去，而不是 _vcol 烘好的那一份（岩壁成了一片白）
+        at = ob.data.attributes.new("rockc", 'FLOAT_VECTOR', 'POINT')
+        at.data.foreach_set("vector", [c for col in C for c in col])
+    else:
+        at = ob.data.attributes.new("rockc", 'FLOAT_COLOR', 'POINT')
+        at.data.foreach_set("color", [c for col in C for c in (col[0], col[1], col[2], 1.0)])
+    def push(x, y, z):
+        """岩壁上的一点（原地形表面）→ 盖在它外面的那块岩石的正面。"""
+        s, d = locate(x, y)
+        for s_ in (s, s + PER):
+            w = z - dip(s_)
+            for (sLb, sLt, sRb, sRt, w0, w1, off, kv) in BL:
+                if w0 <= w < w1:
+                    bb = (w - w0) / (w1 - w0)
+                    if sLb + (sLt - sLb) * bb <= s_ < sRb + (sRt - sRb) * bb:
+                        zlo = cl(w0 + dip(s_), LIP + rise(s_), footc(s_))
+                        return contour(s_, (1 - kv) * Db(s_, z) + kv * Db(s_, zlo) + off - 0.08)
+        return x, y
+    CRAG_Q["push"] = push
+    print(f"[yc] crag: blocks={stat[0]} boulders={stat[1]} verts={len(V)} faces={len(F)} in {time.time() - t0:.1f}s")
+
 def tower_hill(b):
     """黄鹤楼脚下的砌体：山顶广场四周的挡墙和栏杆，南面三层石砌台地和之字形台阶，牌坊、碑廊、四角的亭子，前场铺地，再补树。
     山体本身（岩壁、削坡）在 terrain_geo() 里。"""
@@ -3695,10 +4096,12 @@ def tower_hill(b):
             continue
         slope = math.hypot(surface(x + 0.5, y) - surface(x - 0.5, y), surface(x, y + 0.5) - surface(x, y - 0.5))
         if slope > 1.6:                                          # 岩壁上：贴着岩缝的灌木，偶尔一棵小松
+            # 岩壁外面包了一层岩块（crag()），种在原地形表面上的会埋在石头里：推到岩块的正面上
+            px, py = CRAG_Q["push"](x, y, z) if (CRAG_Q and r1 < 0.36) else (x, y)
             if r1 < 0.30:
-                plant("bush", x, y, 1.0 + 0.8 * r3, z=z - 0.08, force=True)
+                plant("bush", px, py, 1.0 + 0.8 * r3, z=z - 0.08, force=True)
             elif r1 < 0.36:
-                plant("pine", x, y, 0.6 + 0.3 * r3, z=z - 0.12, force=True)
+                plant("pine", px, py, 0.6 + 0.3 * r3, z=z - 0.12, force=True)
         elif r1 < 0.55:                                          # 崖脚和坡上
             kind = "pine" if r2 < 0.5 else ("tree" if r2 < 0.75 else ("maple" if r2 < 0.88 else "ginkgo"))
             plant(kind, x, y, 1.2 + 0.7 * r3, z=z - 0.05, force=True)
@@ -3838,6 +4241,7 @@ def build_scene():
     pavilion_jn(old, TX + 9.0, TY + 8.5, 1.2, 0.95, n=6, z0=TZ, roof=GOLD)
     pavilion_jn(old, TX - 9.0, TY + 8.0, 1.0, 0.9, n=4, roof=GOLD)
     hall_jn(old, TX, TY + 11.5, 4.2, 2.0, 1.0, roof=GOLD, double=True, stair=True)
+    crag()                                                                            # 石矶的岩块（在 tower_hill 之前：它要把岩壁上的灌木推到岩块表面）
     tower_hill(b)
     bz = crane_tower(b, 44.0, -2.0, ground(44.0, -2.0), stories=3, w=6.5, story_h=1.3, platform=False)   # 白云阁
     pavilion_jn(old, 30.0, -12.0, 1.1, 0.9, n=6, roof=GOLD)                               # 山体补实以后正好挂在崖边，不要了
@@ -3859,6 +4263,8 @@ def build_scene():
     path(b, [(19.6, -32.0), (26.0, -28.0), (31.5, -21.5), (38.0, -15.0), (44.0, -10.0), (44.0, -6.0)])   # 前场 → 白云阁
     path(b, [(14.0, 14.8), (15.0, 17.5), (20.0, 20.0)])                                    # 山北
     b.build()
+    if "--crag-only" in argv:                      # 调试：只建到石矶和公园为止，一分钟内出一张局部图（配合 --camfix）
+        return
     # 白云阁周围：原来留了一大圈不种树的范围，山脊上秃了一块浅绿的坡。阁脚 4 个单位以外补上松林和秋色树（自己的随机数状态）
     st = random.getstate(); random.seed(1224)
     for i in range(420):
@@ -4096,13 +4502,17 @@ def setup_camera_lights():
     az = math.radians(36)
     dist = 232.0
     pitch = math.radians(36)
+    FIX = "--camfix" in argv                       # 调试：直接给视线落点和距离（--crag-only 时沙盘不全，自动取景会跑）
+    if FIX:
+        i = argv.index("--camfix")
+        target, dist = tuple(float(v) for v in argv[i + 1:i + 4]), float(argv[i + 4])
     hx, hy = math.sin(az), -math.cos(az)
     cam.location = (target[0] + hx * dist * math.cos(pitch), target[1] + hy * dist * math.cos(pitch),
                     target[2] + dist * math.sin(pitch))
     direction = mathutils.Vector(target) - cam.location
     cam.rotation_euler = direction.to_track_quat('-Z', 'Y').to_euler()
     scene.camera = cam
-    if "--nofit" not in argv:
+    if "--nofit" not in argv and not FIX:
         target, dist = fit_camera(cam, target, hx, hy, pitch, dist)
     CAM.update(target=[round(v, 2) for v in target], dist=round(dist, 1))
     focus = bpy.data.objects.new("Focus", None)
@@ -4296,13 +4706,22 @@ setup_camera_lights()
 print(f"[yc] scene built in {time.time() - t0:.1f}s, objects={len(COL.objects)}")
 if WEB:
     # 网页版：导出 glb + scene.json（见 tools/diorama_export.py）；树木为实例数据，网页里用卡片树
+    CRAG_WEB = float(arg("--cragweb", 0.8))      # 岩块顶点色的整体亮度（顶点色存成 8 位，最大到 1）
     sys.path.insert(0, os.path.normpath(os.path.join(HERE, "..", "tools")))
     import diorama_export as de
-    def _vcol(mn, ob, co, nrm):
-        if mn not in ("Terrain", "LakeBed", "EarthCut"):
+    def _vcol(mn, ob, co, nrm, vi=None):
+        if mn not in ("Terrain", "LakeBed", "EarthCut", "CragRock"):
             return None
         if co is None:
             return (1, 1, 1)
+        if mn == "CragRock":
+            # 石矶的岩块：每块的深浅在逐顶点属性 rockc 里；雨痕、苔、贴水的湿色在成图里由材质加，这里写进顶点色
+            c = ob.data.attributes["rockc"].data[vi].vector
+            k = 1.0 - 0.42 * de.smooth01((0.50 - de.fbm(co.x * 1.7 + co.y * 0.9, co.z * 0.13 + 3.0, 3)) / 0.14)
+            k *= 0.5 + 0.5 * de.smooth01((co.z - 0.05) / 0.65)
+            m = de.smooth01((nrm.z - 0.55) / 0.3) * (0.3 + 0.7 * de.smooth01((de.fbm(co.x * 1.5, co.y * 1.5, 2) - 0.36) / 0.2))
+            moss = (0.30, 0.40, 0.17)
+            return tuple(min(1.0, CRAG_WEB * (c[i] * k * (1 - m) + moss[i] * m)) for i in range(3))
         if mn == "EarthCut":
             return de.strata(co.z)
         if mn == "LakeBed":

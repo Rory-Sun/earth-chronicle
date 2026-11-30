@@ -79,6 +79,9 @@ const MATERIALS = {
   HuiWa: TILE([0.85, 0.87, 0.9]), Kerb: { set: 'PavingStones128', normalOnly: true, repeat: 2.0, roughness: 0.9 }, FlatRoof: { roughness: 0.95 },
   Hedge: { roughness: 0.95 }, Facade3: { roughness: 0.7 },
   HillRock: { set: 'Rock051', repeat: 0.8, tint: [1.0, 0.97, 0.9], roughness: 0.9 },
+  // 黄鹤楼石矶的岩块：每块的深浅、雨痕、苔色在顶点色里，岩石贴图出石纹。
+  // 贴图本身很暗，tint 把它提回来（只用顶点色、不用贴图的话，岩块是一块块光滑的浅色板）
+  CragRock: { set: 'Rock051', repeat: 0.55, tint: [2.4, 2.28, 2.0], roughness: 0.92, vertexColors: true, ownTex: true, normalScale: 1.3 },
   PondGreen: { roughness: 0.06, envMapIntensity: 1.4 },   // 黄鹤楼鹅池的清水：不做镜面反射，靠环境贴图映出天光
   Glass: { metalness: 0.7, roughness: 0.18, envMapIntensity: 1.2 }, RedBrick: { set: 'PavingStones128', normalOnly: true, repeat: 1.5, roughness: 0.85 },
 };
@@ -186,14 +189,18 @@ async function applyMaterial(mesh) {
   if (spec.envMapIntensity != null) mat.envMapIntensity = spec.envMapIntensity;
   if (spec.doubleSide) mat.side = THREE.DoubleSide;
   if (spec.set) {
-    const [col, nor, rgh] = await Promise.all([
+    const maps = await Promise.all([
       spec.normalOnly ? null : loadTexture(spec.set + '_Color', { gray: !!spec.gray }),
       loadTexture(spec.set + '_NormalGL', { srgb: false }),
       spec.normalOnly || spec.matte ? null : loadTexture(spec.set + '_Roughness', { srgb: false }),
     ]);
+    let [col, nor, rgh] = maps;
+    // 贴图对象是按文件名缓存、各材质共用的，repeat 写在贴图上：同一张图谁最后设谁说了算
+    // （Rock051 的法线图实际都用了切面的 0.14）。ownTex 的材质克隆一份，用自己的比例；别的材质保持原样
+    if (spec.ownTex) [col, nor, rgh] = [col, nor, rgh].map((t) => { if (!t) return t; const c = t.clone(); c.needsUpdate = true; return c; });
     for (const t of [col, nor, rgh]) if (t) { t.repeat.set(spec.repeat, spec.repeat); }
     if (col) { mat.map = col; if (spec.gray) mat.color.multiplyScalar(1.0); }
-    if (nor) { mat.normalMap = nor; mat.normalScale.set(0.7, 0.7); }
+    if (nor) { mat.normalMap = nor; mat.normalScale.set(spec.normalScale ?? 0.7, spec.normalScale ?? 0.7); }
     if (rgh) { mat.roughnessMap = rgh; mat.roughness = 1.0; }
     if (spec.gray && col) { mat.color.multiplyScalar(1.15); }
   }

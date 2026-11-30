@@ -69,6 +69,8 @@ const MATERIALS = {
   EarthCut: { set: 'Rock051', repeat: 0.14, tint: [1.5, 1.4, 1.2], roughness: 0.95, vertexColors: true, doubleSide: true },
   LakeBed: { tint: [1, 1, 1], roughness: 0.9, vertexColors: true },
   Leaf: { tint: [1, 1, 1], roughness: 0.9, vertexColors: true },
+  // 故宫的游人：一个材质，衣服、皮肤、头发的颜色在顶点色里
+  Figure: { tint: [1, 1, 1], roughness: 0.85, vertexColors: true },
   Dirt: { set: 'Rock051', repeat: 0.5, tint: [1.2, 1.05, 0.85], roughness: 0.95 },
   GardenRock: { set: 'Rock051', repeat: 0.6, tint: [1.0, 0.98, 0.9], roughness: 0.9 },
   Finial: { metalness: 0.9, roughness: 0.3 }, GoldTrim: { metalness: 0.6, roughness: 0.4 },

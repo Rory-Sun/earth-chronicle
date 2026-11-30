@@ -750,10 +750,115 @@ def _water_material():
 _water_material()
 
 BRONZE = principled("Bronze", (0.21, 0.15, 0.08), rough=0.45, metal=0.75, bevel=0)
-CROWD = [principled(f"Crowd{i}", c, rough=0.85, bevel=0) for i, c in enumerate(
-    [(0.62, 0.12, 0.10), (0.80, 0.78, 0.72), (0.14, 0.22, 0.42), (0.10, 0.10, 0.11), (0.78, 0.60, 0.16),
-     (0.74, 0.40, 0.46), (0.42, 0.44, 0.46), (0.16, 0.38, 0.36), (0.88, 0.86, 0.82), (0.30, 0.18, 0.12)])]
-HAIR = principled("CrowdHair", (0.035, 0.03, 0.028), rough=0.8, bevel=0)
+CROWD_RGB = [(0.62, 0.12, 0.10), (0.80, 0.78, 0.72), (0.14, 0.22, 0.42), (0.10, 0.10, 0.11), (0.78, 0.60, 0.16),
+             (0.74, 0.40, 0.46), (0.42, 0.44, 0.46), (0.16, 0.38, 0.36), (0.88, 0.86, 0.82), (0.30, 0.18, 0.12)]
+# 人偶只用一个材质，颜色取网格上的逐顶点属性 figc：衣服、皮肤、头发各一种颜色，四十来种人偶不必配四十套材质
+FIGURE = principled("Figure", (1.0, 1.0, 1.0), rough=0.85, bevel=0)
+_fa = FIGURE.node_tree.nodes.new("ShaderNodeAttribute")
+_fa.attribute_name = "figc"
+FIGURE.node_tree.links.new(_fa.outputs["Vector"],
+                           next(n for n in FIGURE.node_tree.nodes if n.type == 'BSDF_PRINCIPLED').inputs["Base Color"])
+FIG_INST = {}      # 网页版实例：库物体名 -> [[x, y, z, sx, sy, sz, rx, ry, rz], ...]
+SKIN_RGB = (0.72, 0.52, 0.40)
+
+def figure_mesh(name, kind, top, bottom, hair, hat, extra, R):
+    """一个沙盘人偶的网格，按真人的米数搭（身高约 1.72），脚底在 z = 0，脸朝 −y；摆放时再整体缩放。
+    kind: stand 站 / walk 走 / photo 举着手机拍照 / child 孩子 / dress 长裙 / parasol 打伞 / guide 举小旗的导游。
+    hat: None / ('sun', 颜色) 宽檐遮阳帽 / ('cap', 颜色) 棒球帽。extra: 背包、伞面、小旗的颜色。
+    做成人偶的比例：头略大、身子和腿比真人粗一圈，缩到沙盘上才读得出来。"""
+    V, F, C = [], [], []
+    def add(vs, fs, col):
+        o = len(V)
+        V.extend(vs)
+        F.extend(tuple(i + o for i in f) for f in fs)
+        C.extend([col] * len(vs))
+    def tube(rings, col, n=6, cap0=True, cap1=True):
+        vs, fs = [], []
+        for (cx, cy, z, rx, ry) in rings:
+            vs += [(cx + rx * math.cos(2 * math.pi * i / n), cy + ry * math.sin(2 * math.pi * i / n), z) for i in range(n)]
+        for k in range(len(rings) - 1):
+            for i in range(n):
+                j = (i + 1) % n
+                fs.append((k * n + i, k * n + j, (k + 1) * n + j, (k + 1) * n + i))
+        if cap0:
+            fs.append(tuple(reversed(range(n))))
+        if cap1:
+            fs.append(tuple(range((len(rings) - 1) * n, len(rings) * n)))
+        add(vs, fs, col)
+    def limb(p0, p1, r0, r1, col):
+        p0, p1 = mathutils.Vector(p0), mathutils.Vector(p1)
+        d = (p1 - p0).normalized()
+        a = mathutils.Vector((0, 1, 0)) if abs(d.y) < 0.9 else mathutils.Vector((1, 0, 0))
+        s = d.cross(a).normalized()
+        t = d.cross(s)
+        vs = []
+        for p, r in ((p0, r0), (p1, r1)):
+            vs += [tuple(p + (s + t) * r), tuple(p + (-s + t) * r), tuple(p + (-s - t) * r), tuple(p + (s - t) * r)]
+        add(vs, [(i, (i + 1) % 4, 4 + (i + 1) % 4, 4 + i) for i in range(4)] + [(3, 2, 1, 0), (4, 5, 6, 7)], col)
+    ch = kind == 'child'
+    q = 0.66 if ch else 1.0                  # 身体
+    hq = 0.88 if ch else 1.0                 # 头：孩子的头不按身体缩
+    walk = kind in ('walk', 'guide', 'parasol') or (ch and R.random() < 0.5)
+    hip, sh = 0.84 * q, 1.38 * q
+    st = 0.22 * q if walk else 0.0
+    if kind == 'dress':
+        tube([(0, 0, 0.26, 0.37, 0.34), (0, 0, 0.62, 0.29, 0.26), (0, 0, 0.98, 0.24, 0.19)], top, cap1=False)
+        for sg in (-1, 1):
+            limb((sg * 0.10, 0, 0.28), (sg * 0.10, -0.02, 0.0), 0.07, 0.065, SKIN_RGB)
+        z0 = 0.98
+    else:
+        for sg in (-1, 1):
+            limb((sg * 0.12 * q, 0, hip), (sg * 0.125 * q, -sg * st, 0.0), 0.125 * q, 0.10 * q, bottom)
+        z0 = hip - 0.24 * q                    # 上衣盖过胯：从上往下看，衣服的颜色占大头
+    tube([(0, 0, z0, 0.255 * q, 0.20 * q), (0, 0, sh, 0.29 * q, 0.20 * q), (0, 0, sh + 0.06 * q, 0.12 * q, 0.11 * q)], top, cap0=True)
+    for sg in (-1, 1):                        # 胳膊和手
+        s0 = (sg * 0.34 * q, 0.0, sh - 0.03 * q)
+        if kind == 'photo':
+            h1 = (sg * 0.10, -0.36, sh + 0.14)
+        elif kind == 'parasol' and sg == 1:
+            h1 = (0.24, -0.20, sh - 0.12)
+        elif kind == 'guide' and sg == 1:
+            h1 = (0.34, -0.06, sh + 0.44)
+        elif walk:
+            h1 = (sg * 0.36 * q, sg * 0.20 * q, hip + 0.02 * q)
+        else:
+            h1 = (sg * 0.37 * q, -0.03 * q, hip - 0.02 * q)
+        limb(s0, h1, 0.082 * q, 0.068 * q, top)
+        dv = (mathutils.Vector(h1) - mathutils.Vector(s0)).normalized()
+        limb(h1, tuple(mathutils.Vector(h1) + dv * 0.10 * q), 0.062 * q, 0.055 * q, SKIN_RGB)
+    rh = 0.165 * hq
+    zc = sh + 0.06 * q + rh * 0.98
+    tube([(0, 0, zc - rh * 0.95, rh * 0.55, rh * 0.55), (0, 0, zc - rh * 0.4, rh, rh), (0, 0, zc + rh * 0.4, rh, rh),
+          (0, 0, zc + rh * 0.95, rh * 0.55, rh * 0.55)], SKIN_RGB)
+    lo = 0.9 if kind == 'dress' else 0.05      # 长裙的留长发
+    tube([(0, 0.035 * hq, zc - rh * lo, rh * 1.06, rh * 1.04), (0, 0.03 * hq, zc + rh * 0.45, rh * 1.08, rh * 1.06),
+          (0, 0.015 * hq, zc + rh * 1.04, rh * 0.6, rh * 0.6)], hair, cap0=False)
+    if hat is not None:
+        if hat[0] == 'sun':
+            tube([(0, 0, zc + rh * 0.50, rh * 2.1, rh * 2.1), (0, 0, zc + rh * 0.72, rh * 1.05, rh * 1.05)], hat[1], n=8)
+            tube([(0, 0, zc + rh * 0.72, rh * 1.05, rh * 1.05), (0, 0, zc + rh * 1.22, rh * 0.85, rh * 0.85)], hat[1], n=8, cap0=False)
+        else:
+            tube([(0, 0.01, zc + rh * 0.42, rh * 1.13, rh * 1.13), (0, 0.01, zc + rh * 1.12, rh * 0.8, rh * 0.8)], hat[1], cap0=False)
+            limb((0, -rh * 0.9, zc + rh * 0.5), (0, -rh * 1.9, zc + rh * 0.42), rh * 0.55, rh * 0.45, hat[1])
+    if kind in ('walk', 'stand', 'photo') and extra is not None:      # 背包
+        limb((0, 0.29, hip + 0.10), (0, 0.29, sh - 0.04), 0.14, 0.12, extra)
+    if kind == 'parasol':
+        tp = (0.09, -0.06, 2.20)
+        limb((0.24, -0.20, sh - 0.12), tp, 0.014, 0.014, (0.25, 0.22, 0.2))
+        n = 8
+        rim = [(tp[0] + 0.58 * math.cos(2 * math.pi * i / n), tp[1] + 0.58 * math.sin(2 * math.pi * i / n), 2.02) for i in range(n)]
+        add(rim + [tp], [(i, (i + 1) % n, n) for i in range(n)] + [((i + 1) % n, i, n) for i in range(n)], extra)
+    if kind == 'guide':
+        limb((0.34, -0.06, sh + 0.44), (0.34, -0.06, 2.62), 0.014, 0.014, (0.25, 0.22, 0.2))
+        fl = [(0.34, -0.06, 2.62), (0.34, -0.06, 2.36), (0.72, -0.06, 2.40), (0.72, -0.06, 2.58)]
+        add(fl, [(0, 1, 2, 3), (3, 2, 1, 0)], extra)
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(V, [], F)
+    me.materials.append(FIGURE)
+    at = me.attributes.new(name="figc", type='FLOAT_VECTOR', domain='POINT')
+    at.data.foreach_set("vector", [c for col in C for c in col])
+    me.update()
+    return me
 
 VARIANTS = {}      # kind -> [(mesh, height, zmin)]
 TREE_H = {"tree": 1.5, "willow": 1.4, "pine": 1.7, "bush": 0.42, "ginkgo": 1.5, "maple": 1.4}
@@ -1178,16 +1283,48 @@ def water():
 
 def court_life():
     """广场和台基上的陈设与游人。空荡荡的石板地看不出尺度；人和铜缸给出比例，也让中轴线有了人气。
-    用自己的随机数，不影响树木的位置。小人按沙盘人偶做：一段身子一个头，比真实比例大一倍（建筑本身也放大了 1.8 倍）。"""
+    用自己的随机数，不影响树木的位置。小人是沙盘人偶（figure_mesh）：有头、身子、胳膊和腿，站、走、拍照、
+    孩子、长裙、打伞、举小旗的导游几种，一共四十来个样子，每个人从里面挑一个，同一个样子的人共用一份网格。
+    比真实比例大一倍多（建筑本身也放大了 1.8 倍）。原来是一段身子一个头的两截棱柱，拉近了是一地彩色的小木桩。"""
     R = random.Random(2101)
+    R2 = random.Random(2103)                 # 人偶的样子和朝向另用一个随机数：R 的取数次序不变，人还站在原来的位置
     b = B("CourtLife")
     ZT, ZH = FLOOR + 3 * 0.45, FLOOR + 0.5
     n_people = [0]
+    BOTTOMS = [(0.12, 0.19, 0.36), (0.07, 0.07, 0.08), (0.46, 0.41, 0.31), (0.34, 0.35, 0.37), (0.74, 0.72, 0.66), (0.14, 0.22, 0.42)]
+    HAIRS = [(0.03, 0.027, 0.025)] * 5 + [(0.16, 0.09, 0.05), (0.55, 0.54, 0.52)]
+    HATS = [('sun', (0.80, 0.72, 0.50)), ('sun', (0.90, 0.88, 0.84)), ('cap', (0.70, 0.12, 0.10)), ('cap', (0.12, 0.20, 0.40)),
+            ('cap', (0.88, 0.86, 0.82))]
+    BRIGHT = [(0.80, 0.16, 0.14), (0.92, 0.80, 0.30), (0.20, 0.42, 0.62), (0.90, 0.88, 0.84), (0.84, 0.45, 0.55)]
+    KINDS = ['stand'] * 11 + ['walk'] * 13 + ['photo'] * 3 + ['child'] * 4 + ['dress'] * 5 + ['parasol'] * 3 + ['guide']
+    POOL = []
+    for i, kd in enumerate(KINDS):
+        hat = R2.choice(HATS) if (kd not in ('parasol',) and R2.random() < 0.32) else None
+        if kd == 'parasol':
+            ex = R2.choice(BRIGHT)
+        elif kd == 'guide':
+            ex = (0.92, 0.78, 0.16)
+        else:
+            ex = R2.choice(BOTTOMS + BRIGHT[:3]) if R2.random() < 0.4 else None
+        POOL.append(figure_mesh(f"Fig{i:02d}", kd, R2.choice(CROWD_RGB), R2.choice(BOTTOMS), R2.choice(HAIRS), hat, ex, R2))
+    gh = [0.0]                               # 这一群人大致朝哪边
     def person(x, y, z):
         k = R.uniform(0.88, 1.12)
-        prism(b, x, y, z, 0.066 * k, 0.27 * k, CROWD[R.randrange(len(CROWD))], n=6)
-        # 从上往下看，头顶占了小人的一半：三成的人戴帽子（浅色或彩色），否则满场都是黑点
-        prism(b, x, y, z + 0.27 * k, 0.040 * k, 0.07 * k, CROWD[R.randrange(len(CROWD))] if R.random() < 0.32 else HAIR, n=6)
+        R.randrange(len(CROWD_RGB))          # 这三次取数是原来挑衣服和帽子颜色用的，留着是为了后面的人不挪位置
+        if R.random() < 0.32:
+            R.randrange(len(CROWD_RGB))
+        me = POOL[R2.randrange(len(POOL))]
+        s, rot = 0.235 * k, gh[0] + R2.gauss(0.0, 0.4)
+        if WEB:
+            name = "Lib_" + me.name
+            if name not in FIG_INST:
+                FIG_INST[name] = []
+                COL.objects.link(bpy.data.objects.new(name, me))
+            FIG_INST[name].append([x, y, z, s, s, s, 0.0, 0.0, rot])
+        else:
+            ob = bpy.data.objects.new("Fig", me)
+            ob.location, ob.scale, ob.rotation_euler = (x, y, z), (s, s, s), (0.0, 0.0, rot)
+            COL.objects.link(ob)
         n_people[0] += 1
     def vat(x, y, z, k=1.0):
         box(b, x, y, z, 0.34 * k, 0.34 * k, 0.06 * k, MARBLE)
@@ -1205,6 +1342,8 @@ def court_life():
         for _ in range(groups):
             gx = max(x0, min(x1, R.gauss(0.0, axis))) if axis > 0 else R.uniform(x0, x1)   # axis > 0：往中轴线上聚
             gy = R.uniform(y0, y1)
+            # 一群人大致朝一个方向：七成沿中轴线朝南或朝北（脸朝 −y 是南），其余随意
+            gh[0] = (R2.choice((0.0, math.pi)) + R2.gauss(0.0, 0.45)) if R2.random() < 0.7 else R2.uniform(0.0, 2 * math.pi)
             for _ in range(R.randint(*size)):
                 x, y = gx + R.gauss(0, spread), gy + R.gauss(0, spread)
                 if not (x0 <= x <= x1 and y0 <= y <= y1):
@@ -1739,7 +1878,10 @@ if "--export-glb" in argv:
     # 网页版：导出 glb + scene.json（见 tools/diorama_export.py），不渲染
     sys.path.insert(0, os.path.normpath(os.path.join(HERE, "..", "tools")))
     import diorama_export as de
-    def _vcol(mn, ob, co, nrm):
+    def _vcol(mn, ob, co, nrm, vi=None):
+        if mn == "Figure":
+            # 网页的环境光比成图平，照搬成图的颜色会发粉；按 1.45 次方压深一档（在浏览器里对着成图调的）
+            return (1, 1, 1) if co is None else tuple(c ** 1.45 for c in ob.data.attributes["figc"].data[vi].vector)
         if mn == "EarthCut":
             return de.strata(co.z) if co is not None else (1, 1, 1)
         if mn == "Leaf":
@@ -1750,13 +1892,14 @@ if "--export-glb" in argv:
         return None
     de.export_scene(arg("--export-glb", os.path.join(HERE, "web")), {"Backdrop"}, _vcol, uv_scale=1.0, ao_objects=(), extra={
         "title": "北京故宫", "unit_m": 10,
-        "camera": {"target": CAM["target"], "az": 33, "dist": CAM["dist"], "pitch": 37, "lens": 48, "min_dist": 60, "max_dist": 460},
+        "camera": {"target": CAM["target"], "az": 33, "dist": CAM["dist"], "pitch": 37, "lens": 48, "min_dist": 36, "max_dist": 460},
         "sun": {"euler_deg": [58, 0, 312], "color": [1.0, 0.91, 0.76], "strength": 2.5},
         "backdrop": [[0.90, 0.85, 0.72], [0.94, 0.90, 0.79]],
         "water": ["PondWater"], "bounds": list(ISL), "shadow_half": 110, "fog": [0.90, 0.87, 0.78],
         "lake": {"pscale": 4.0, "ripple": 0.12, "glitter": 0.0, "clear": 0.12, "reflRange": [0.17, 0.80], "distortion": 0.008,
                  "colDeep": list(W_DEEP), "colNear": list(W_NEAR), "colShore": list(W_SHORE)},
         "mat": {"StonePaving": {"repeat": 1.5}},
+        "instances": FIG_INST,
         "plants": PLANTS, "plant_kinds": {k: len(v) for k, v in LIB_TREES.items()},
         "plant_src": {"maple": "tree", "ginkgo": "tree"},
         "plant_tint": {"maple": "rgba(165,58,28,0.68)", "ginkgo": "rgba(216,164,50,0.70)"}, "plant_billboard": True,

@@ -1624,6 +1624,7 @@ nt.links.new(_fm('MULTIPLY', _fa, float(arg("--foam", 0.8))), nt.nodes["Principl
 
 RIDGE_GOLD = principled("RidgeGold", (0.33, 0.19, 0.045), rough=0.45, coat=0.3)     # 戗脊、檐口：比瓦面深一档的琉璃
 EAVE_UNDER = principled("EaveUnder", (0.34, 0.10, 0.07), rough=0.6)                # 檐底的椽望：朱红
+GABLE_RED = principled("GableRed", (0.20, 0.036, 0.026), rough=0.6)                # 抱厦的山花：深一档的朱红，晒到太阳才不发粉
 
 def curved_roof(b, cx, cy, z, ho, hi, rise, mat, curl=0.9, flare=0.5, sag=0.15, seg=12, rows=5, t=0.12, ridge_t=0.085, tip=0.55):
     """方形的曲面屋顶（黄鹤楼的腰檐和攒尖顶）。檐口每边 seg 段：越靠近屋角，檐口抬得越高（起翘 curl）、
@@ -1675,19 +1676,113 @@ def curved_roof(b, cx, cy, z, ho, hi, rise, mat, curl=0.9, flare=0.5, sag=0.15, 
         rod(b, tuple(c0), tuple(tip_p), ridge_t * 0.75, RIDGE_GOLD, lift=0.02)  # 翘角尖
         prism(b, tip_p.x, tip_p.y, tip_p.z - 0.02, ridge_t * 0.9, ridge_t * 2.4, FINIAL, n=6)
 
-def gable(b, cx, cy, z, w, d, h, ang, mat=GOLD, curl=0.3, t=0.12):
-    """歇山式小顶（抱厦 / 翘角）：脊沿本地 x 轴，前坡朝本地 +y（外侧），绕 (cx, cy) 转 ang。"""
+def porch_roof(b, ox, oy, z, ang, hw, zmain, yclamp, mat, rk=1.0, t=0.1):
+    """抱厦的歇山小顶，山面朝外。本地坐标：x 沿墙，y 朝外，原点在这一面墙的正中，z 从主檐的檐口高度算起。
+    下面是三面的小檐（左、前、右），前面两个角起翘、出翘；上面是两坡的小屋顶，脊垂直于墙，
+    朝外的三角形山花是朱红的，边上一道博风，尖上挂悬鱼。小檐和两坡都往里伸到和主檐屋面相交为止：
+    zmain(y) 是主檐屋面在 y 处的高度，yclamp 是最多伸到哪里（上一层平座的边）。
+    原来的 gable() 是脊平行于墙的一块斜板，贴在主檐上。"""
     c, s = math.cos(ang), math.sin(ang)
     def T(x, y, zz):
-        return (cx + x * c - y * s, cy + x * s + y * c, zz)
-    hw, hd = w / 2, d / 2
-    top = [T(-hw, hd, z + curl), T(hw, hd, z + curl), T(hw, -hd, z + curl * 0.3), T(-hw, -hd, z + curl * 0.3),
-           T(-hw * 0.55, 0, z + h), T(hw * 0.55, 0, z + h)]
-    faces = [(0, 1, 5, 4), (2, 3, 4, 5), (1, 2, 5), (3, 0, 4)]
-    _shell(b, top, faces, 4, mat, t)
-    rod(b, top[4], top[5], 0.04, RIDGE, lift=0.01)
-    for (ci, ri) in ((0, 4), (1, 5)):
-        rod(b, top[ci], top[ri], 0.035, RIDGE, lift=0.01)
+        return (ox + x * c - y * s, oy + x * s + y * c, z + zz)
+    def yback(zz):
+        lo, hi = -8.0, 1.5
+        for _ in range(26):
+            mid = (lo + hi) / 2
+            if zmain(mid) > zz:
+                lo = mid
+            else:
+                hi = mid
+        return max(yclamp, lo - 0.1)
+    fine = rk > 0.9
+    ns, sf, rows, rg = (3, 6, 2, 3) if fine else (2, 4, 1, 2)
+    ze = 0.15
+    inset = 0.26 * hw
+    hwi = hw - inset
+    r1, r2 = 0.42 * inset, 0.5 * hwi
+    yf = 1.5 + 0.65 * rk
+    yfi = yf - inset
+    curl, flare, sag = 0.5 * rk, 0.28 * rk, 0.15
+    ybo, ybi = yback(ze), yback(ze + r1)
+    N = 2 * ns + sf
+    def skirt_pt(j, r):
+        v = r / rows
+        if j <= ns or j >= ns + sf:
+            sx = -1.0 if j <= ns else 1.0
+            u = (j if j <= ns else N - j) / ns
+            a = u ** 3
+            eo = (sx * (hw + flare * a), ybo + (yf - ybo) * u + flare * a)
+            ei = (sx * hwi, ybi + (yfi - ybi) * u)
+            side = True
+        else:
+            sg = -1.0 + 2.0 * (j - ns) / sf
+            a = abs(sg) ** 3
+            eo = (sg * (hw + flare * a), yf + flare * a)
+            ei = (sg * hwi, yfi)
+            side = False
+        x, y = eo[0] + (ei[0] - eo[0]) * v, eo[1] + (ei[1] - eo[1]) * v
+        zz = ze + curl * a * (1 - v) + r1 * v - sag * r1 * math.sin(math.pi * v)
+        return T(x, y, zz), ((y if side else x), 1.7 * (z + ze + r1 * v))     # 瓦垄的 UV 不跟起翘走，不然翘角上的瓦纹被拉歪
+    def sid(r, j):
+        return r * (N + 1) + j
+    top = [skirt_pt(j, r)[0] for r in range(rows + 1) for j in range(N + 1)]
+    faces, uvs = [], []
+    for r in range(rows):
+        for j in range(N):
+            faces.append((sid(r, j + 1), sid(r, j), sid(r + 1, j), sid(r + 1, j + 1)))
+            uvs.append([skirt_pt(j + 1, r)[1], skirt_pt(j, r)[1], skirt_pt(j, r + 1)[1], skirt_pt(j + 1, r + 1)[1]])
+    b.add(top, faces, mat, uvs=uvs)
+    bot = [(x, y, zz - t) for (x, y, zz) in top]
+    b.add(bot, [tuple(reversed(f)) for f in faces], EAVE_UNDER)                 # 檐底
+    n1 = N + 1
+    ring = top[:n1] + bot[:n1]
+    b.add(ring, [(j, j + 1, n1 + j + 1, n1 + j) for j in range(N)], RIDGE_GOLD)   # 檐口
+    rt = (0.075 if fine else 0.055) * rk
+    for j in (ns, ns + sf):                                                     # 两条戗脊和翘角尖
+        pts = [top[sid(r, j)] for r in range(rows + 1)]
+        for a_, b_ in zip(pts[:-1], pts[1:]):
+            rod(b, a_, b_, rt, RIDGE_GOLD, lift=0.02)
+        c0, c1 = mathutils.Vector(pts[0]), mathutils.Vector(pts[1])
+        out = (c0 - c1); out.z = 0.0; out.normalize()
+        tip_p = c0 + out * (0.4 * rk) + mathutils.Vector((0, 0, 0.3 * rk))
+        rod(b, tuple(c0), tuple(tip_p), rt * 0.75, RIDGE_GOLD, lift=0.02)
+        prism(b, tip_p.x, tip_p.y, tip_p.z - 0.02, rt * 0.65, rt * 2.0, FINIAL, n=5)
+    # 上面的两坡：自小檐的上沿（x = ±hwi）到脊（x = 0）
+    yfe = yfi - 0.02
+    prof = []
+    for r in range(rg + 1):
+        v = r / rg
+        prof.append((hwi * (1 - v), ze + r1 + r2 * v - 0.1 * r2 * math.sin(math.pi * v)))
+    ztop = prof[-1][1]
+    for sx in (-1.0, 1.0):
+        F = [T(sx * px, yfe, pz) for (px, pz) in prof]
+        Bk = [T(sx * px, min(yfe - 0.3, yback(pz)), pz) for (px, pz) in prof]
+        fu = [(yfe, 1.7 * (z + pz)) for (px, pz) in prof]
+        bu = [(min(yfe - 0.3, yback(pz)), 1.7 * (z + pz)) for (px, pz) in prof]
+        D = [(x, y, zz - 0.13) for (x, y, zz) in F]
+        vs = F + Bk + D
+        n2 = rg + 1
+        fs, us, ff = [], [], []
+        for r in range(rg):
+            q = (r, n2 + r, n2 + r + 1, r + 1)
+            qu = [fu[r], bu[r], bu[r + 1], fu[r + 1]]
+            w_ = (r, r + 1, 2 * n2 + r + 1, 2 * n2 + r)
+            if sx > 0:
+                q, qu, w_ = tuple(reversed(q)), list(reversed(qu)), tuple(reversed(w_))
+            fs.append(q); us.append(qu); ff.append(w_)
+        b.add(vs, fs, mat, uvs=us)
+        b.add(vs, ff, RIDGE_GOLD)                                               # 博风
+        for a_, b_ in zip(F[:-1], F[1:]):
+            rod(b, a_, b_, rt * 0.8, RIDGE_GOLD, lift=0.01)                     # 垂脊
+    yg = yfe - 0.08                                                             # 山花
+    G = [(-px, pz - 0.02) for (px, pz) in prof] + [(px, pz - 0.02) for (px, pz) in reversed(prof[:-1])]
+    gv = [T(0.0, yg, ze + r1 - 0.04)] + [T(gx, yg, gz) for (gx, gz) in G]
+    b.add(gv, [(0, k + 1, k + 2) for k in range(len(G) - 1)], GABLE_RED)
+    hx, hy, _ = T(0.0, yg + 0.035, 0.0)
+    rbox(b, hx, hy, z + ztop - 0.5 * r2, 0.2 * hwi, 0.05, 0.36 * r2, FINIAL, ang)   # 悬鱼
+    rod(b, T(0.0, min(yfe - 0.3, yback(ztop)), ztop), T(0.0, yfe, ztop), rt, RIDGE_GOLD, lift=0.02)   # 正脊
+    rod(b, T(0.0, yfe, ztop), T(0.0, yfe + 0.22 * rk, ztop + 0.2 * rk), rt * 0.8, RIDGE_GOLD, lift=0.02)
+    return hwi
 
 def crane_tower(b, cx, cy, z0, stories=5, w=13.0, story_h=1.9, roof=GOLD, platform=True):
     """黄鹤楼：层层平座朱栏、每面三翘角（主檐四角 + 中间抱厦两角）、顶层攒尖宝顶。"""
@@ -1720,11 +1815,27 @@ def crane_tower(b, cx, cy, z0, stories=5, w=13.0, story_h=1.9, roof=GOLD, platfo
         box(b, cx, cy, zb + story_h - 0.28, w + 0.3, w + 0.3, 0.1, TRIM)
         rz = zb + story_h
         sides = ((0, 1, 0.0), (0, -1, math.pi), (1, 0, -math.pi / 2), (-1, 0, math.pi / 2))
+        def porches(zm, yclamp):
+            """四面的抱厦：歇山小顶，底下凸出半间的格扇、四根柱、一道檐枋。"""
+            for (dx, dy, ang) in sides:
+                ox, oy = cx + dx * w / 2, cy + dy * w / 2
+                hwi = porch_roof(b, ox, oy, rz, ang, 0.21 * w, zm, yclamp, roof, rk=rk)
+                bw, fy = hwi * 1.84, 0.5 * rk
+                ca, sa = math.cos(ang), math.sin(ang)
+                def L(x, y):
+                    return ox + x * ca - y * sa, oy + x * sa + y * ca
+                mx, my = L(0.0, (fy - 0.6) / 2)
+                rbox(b, mx, my, zb, bw, fy + 0.6, story_h - 0.03, LATTICE, ang)
+                mx, my = L(0.0, (fy + 0.12 - 0.3) / 2)
+                rbox(b, mx, my, rz - 0.17, bw + 0.24, fy + 0.42, 0.2, EAVE, ang)
+                for fx in ((-0.5, 0.5) if rk <= 0.9 else (-0.5, -1 / 6, 1 / 6, 0.5)):
+                    px, py = L(fx * (bw - 0.04), fy + 0.02)
+                    prism(b, px, py, zb, 0.09 * min(1.0, rk + 0.1), story_h - 0.17, COLUMN, n=6)
         if not last:
             curved_roof(b, cx, cy, rz, (w + 3.0) / 2, (w + 3.0) / 2 - 2.0, 0.8, roof, curl=0.95 * rk, flare=0.55 * rk, sag=0.16,
                         ridge_t=0.11 * rk, tip=0.55 * rk)
-            for (dx, dy, ang) in sides:
-                gable(b, cx + dx * (w / 2 + 0.9), cy + dy * (w / 2 + 0.9), rz + 0.12, w * 0.42, 2.6, 0.85, ang, roof, curl=0.4)
+            zm = lambda y: 0.8 * (lambda v: v - 0.16 * math.sin(math.pi * v))(min(1.0, max(0.0, (1.5 - y) / 2.0)))
+            porches(zm, 0.33)
             z = rz + 0.75
             w -= 1.0
         else:
@@ -1732,8 +1843,9 @@ def crane_tower(b, cx, cy, z0, stories=5, w=13.0, story_h=1.9, roof=GOLD, platfo
             hh = w * 0.42 + 1.2
             curved_roof(b, cx, cy, rz, (w + 3.0) / 2, 0.15, hh, roof, curl=1.05 * rk, flare=0.6 * rk, sag=0.2, rows=8,
                         ridge_t=0.12 * rk, tip=0.6 * rk)
-            for (dx, dy, ang) in sides:
-                gable(b, cx + dx * (w / 2 + 0.9), cy + dy * (w / 2 + 0.9), rz + 0.12, w * 0.4, 2.6, 0.85, ang, roof, curl=0.4)
+            run = (w + 3.0) / 2 - 0.15
+            zm = lambda y: hh * (lambda v: v - 0.2 * math.sin(math.pi * v))(min(1.0, max(0.0, (1.5 - y) / run)))
+            porches(zm, -99.0)
             zt = rz + hh
             prism(b, cx, cy, zt - 0.1, 0.24, 0.5, FINIAL, n=8)
             for k in range(3):

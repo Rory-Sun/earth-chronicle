@@ -2247,10 +2247,71 @@ def _roof(b, cx, cy, zt, w, d, rim, rs, n_box):
         my = cy + rs.uniform(-1, 1) * (d / 2 - md / 2 - 0.25)
         box(b, mx, my, zt + 0.05, mw, md, 0.24 + 0.13 * j, CONCRETE if j % 2 == 0 else FACADE4)
 
+TOWER_N = {}     # 各种楼型建了几栋（日志里看分布）
+def _clad(b, cx, cy, w, d, zb, zt, fh, wall, glass, sides=(1, 1, 1, 1), pier=0.64, pw=0.22, piers=True):
+    """给一个方盒体量开窗：每层一条玻璃带，只在 sides 标出的面上露出来（南 -y、东 +x、北 +y、西 -x），
+    其余的面缩在墙里，是实墙（板楼的山墙）；露出的面上再排窗间墙。一层一个盒子，不因为分面多出几何。"""
+    s0, s1, s2, s3 = sides
+    e, r = 0.016, 0.03
+    x0, x1 = cx - w / 2 - (e if s3 else -r), cx + w / 2 + (e if s1 else -r)
+    y0, y1 = cy - d / 2 - (e if s0 else -r), cy + d / 2 + (e if s2 else -r)
+    nf = max(1, int(round((zt - zb) / fh)))
+    f = (zt - zb) / nf
+    for k in range(nf):
+        box(b, (x0 + x1) / 2, (y0 + y1) / 2, zb + k * f + 0.27 * f, x1 - x0, y1 - y0, 0.44 * f, glass)
+    if not piers:
+        return
+    def col(ln, fixed, along_x):
+        n = max(2, int(round(ln / pier)) + 1)
+        for k in range(n):
+            u = -ln / 2 + 0.02 + pw / 2 + (ln - 0.04 - pw) * k / (n - 1)
+            if along_x:
+                box(b, cx + u, fixed, zb, pw, 0.07, zt - zb, wall)
+            else:
+                box(b, fixed, cy + u, zb, 0.07, pw, zt - zb, wall)
+    if s0: col(w, cy - d / 2, True)
+    if s2: col(w, cy + d / 2, True)
+    if s1: col(d, cx + w / 2, False)
+    if s3: col(d, cx - w / 2, False)
+
+def _curtain(b, cx, cy, w, d, zb, zt, fh, gm, frame, band, fin):
+    """玻璃幕墙的一段体量：玻璃盒子，每层一道楼板线（band 是线的高度：细的是铝框，粗的是实墙的窗下墙），竖梃间距 fin（0 = 不要）。"""
+    box(b, cx, cy, zb, w, d, zt - zb, gm)
+    nf = max(1, int(round((zt - zb) / fh)))
+    f = (zt - zb) / nf
+    for k in range(1, nf + 1):
+        box(b, cx, cy, zb + k * f - band, w + 0.03, d + 0.03, band, frame)
+    if fin > 0:
+        _face_cols(b, cx, cy, w, d, frame, fin, 0.07, 0.035, zb, zt, True)
+
+def _roofkit(b, cx, cy, zt, w, d, rs, solar=False, tank=True):
+    """屋顶上的零碎：水箱、成排的太阳能热水器（住宅楼）、空调外机。小到网页版看不出的不导出。"""
+    if tank:
+        prism(b, cx + rs.uniform(-0.3, 0.3) * w, cy + rs.uniform(0.1, 0.28) * d, zt + 0.05, 0.2, 0.3, CONCRETE, n=10)
+    px, py = rs.uniform(-0.25, 0.25) * w, rs.uniform(-0.3, -0.05) * d
+    if WEB:
+        return
+    if solar:
+        nx = max(2, int((w - 0.7) / 0.42))
+        for i in range(nx):
+            for j in range(2):
+                box(b, cx - (nx - 1) * 0.21 + i * 0.42, cy - d * 0.2 + j * 0.3, zt + 0.07, 0.28, 0.15, 0.03, PORTAL)
+    else:
+        for i in range(3):
+            box(b, cx + px + (i - 1) * 0.34, cy + py, zt + 0.05, 0.22, 0.2, 0.13, FACADE4)
+
 def tower_block(b, cx, cy, w, d, floors, glassy, wr, z0, rs, lot):
-    """现代高楼。三种做法：玻璃幕墙写字楼、带阳台的住宅板楼、竖向窗带的塔楼；多数带裙楼，屋顶有女儿墙、设备间、水箱或天线。
+    """现代高楼。原来三种做法都是一个直上直下的方盒子，四个立面一模一样，屋顶一块灰板。
+    现在每种做法都有体量上的变化（读得出轮廓和阴影），立面分正面、背面和山墙：
+      - 写字楼：玻璃幕墙的楼身旁边立一个实墙的核心筒；或者分三段逐层收进；或者整块玻璃体加屋顶机房。
+        楼板线有细铝框和粗窗下墙两种，竖梃有疏、密和不要三种；
+      - 住宅板楼：进深收窄，朝南是一列列凸出来的阳台（白栏板一层一条），背面是凸出屋面的楼梯间，
+        两头的山墙是实墙，只有一条竖窗；屋顶有水箱和成排的太阳能热水器；
+      - 住宅塔楼：十字形平面（两个体量交叉，凹角里是深的阴影），中间一段高出屋面；
+      - 竖向窗带的塔楼：顶上两层收进，其中一部分再戴一个四坡瓦顶（九十年代高楼常见的"小帽子"）。
+    多数带裙楼，裙楼有雨篷和屋顶绿地。
     floors / glassy / wr 是 city() 按原来的顺序抽的随机数；其余变化都用 rs（按街区定种子的独立随机数，不动全局的）。
-    lot 是地块范围，裙楼不出地块。"""
+    所有体量都不出 w × d 的范围（裙楼不出地块 lot）。顶面高度相同又互相重叠的面会渲染成黑块，所以交叉的体量高度都错开。"""
     H = floors * 0.62
     nf = max(4, int(round(H / 0.41)))
     fh = H / nf
@@ -2268,60 +2329,177 @@ def tower_block(b, cx, cy, w, d, floors, glassy, wr, z0, rs, lot):
         box(b, pcx, pcy, z0 + 0.08, pw + 0.04, pd + 0.04, 0.28, GLASS)
         box(b, pcx, pcy, z0 + 0.50, pw + 0.04, pd + 0.04, 0.20, GLASS)
         box(b, pcx, pcy, z0 + ph, pw + 0.07, pd + 0.07, 0.05, FLATROOF)
+        # 裙楼屋顶露在楼身外面的一条：绿地；朝南的入口上一片雨篷
+        side = rs.choice((-1, 1))
+        gw = (px1 - (cx + w / 2)) if side > 0 else ((cx - w / 2) - px0)
+        if gw > 0.35:
+            gx = (cx + w / 2 + px1) / 2 if side > 0 else (px0 + cx - w / 2) / 2
+            box(b, gx, pcy, z0 + ph + 0.05, gw - 0.22, pd - 0.3, 0.03, LAWN)
+        if py0 - 0.3 > lot[1]:
+            box(b, cx, py0 - 0.14, z0 + 0.40, min(1.3, w * 0.4), 0.3, 0.04, WHITE_WALL)
     if glassy:
-        # 写字楼：玻璃幕墙，每层一道楼板线，竖梃
         gm = GLASS2 if rs.random() < 0.55 else GLASS
         frame = FACADE4 if rs.random() < 0.6 else CONCRETE
-        box(b, cx, cy, z0, w, d, H, gm)
-        for k in range(1, nf + 1):
-            box(b, cx, cy, z0 + k * fh - 0.07, w + 0.03, d + 0.03, 0.07, frame)
-        _face_cols(b, cx, cy, w, d, frame, 0.78, 0.07, 0.035, z0, zt, True)
-        _roof(b, cx, cy, zt, w, d, frame, rs, 1)
-        if floors >= 9:                                                # 顶上收进的机房层和天线
-            box(b, cx, cy, zt + 0.05, w * 0.58, d * 0.58, 0.62, gm)
-            box(b, cx, cy, zt + 0.67, w * 0.58 + 0.06, d * 0.58 + 0.06, 0.06, frame)
-            prism(b, cx + w * 0.12, cy, zt + 0.73, 0.035, rs.uniform(0.9, 1.9), STEEL, n=6)
+        st, sp, fn = rs.random(), rs.random(), rs.random()
+        # 粗的窗下墙（横向长窗）/ 细的铝框。粗的不能太粗、也不能用白墙：第一版 0.16 的白色窗下墙占了层高的四成，
+        # 缩到成图的大小整栋楼成了白盒子，城区里那几栋蓝绿色的玻璃楼就没了
+        band, bmat = (0.11, frame) if sp < 0.25 else (0.07, frame)
+        fin = 0.0 if (sp < 0.25 and fn < 0.6) else (0.4 if fn > 0.75 else 0.78)
+        if st < 0.4 and floors >= 7:
+            # 楼身 + 核心筒：实墙的筒体贴在一头，比楼身高出一截
+            TOWER_N["核心筒写字楼"] = TOWER_N.get("核心筒写字楼", 0) + 1
+            sd = rs.choice((-1, 1))
+            cw, cd, top = w * 0.27, d * 0.72, rs.uniform(0.55, 0.95)
+            sw = w - cw + 0.06
+            sx = cx - sd * (cw - 0.06) / 2
+            _curtain(b, sx, cy, sw, d, z0, zt, fh, gm, bmat, band, fin)
+            _roof(b, sx, cy, zt, sw, d, frame, rs, 1)
+            _roofkit(b, sx, cy, zt, sw, d, rs, tank=False)
+            kx, ky = cx + sd * (w - cw) / 2, cy + rs.choice((-1, 1)) * (d - cd) / 2 * 0.6
+            core = FACADE3 if gm is GLASS2 else FACADE4                    # 筒体用深一档的面材（蓝绿玻璃配褐色面砖，灰蓝玻璃配铝板），和玻璃楼身分得开
+            box(b, kx, ky, z0, cw, cd, H + top, core)
+            for k in range(3, nf, 3):                                      # 筒体的墙面每三层一道分缝线，不然是一整块板
+                box(b, kx, ky, z0 + k * fh - 0.02, cw + 0.03, cd + 0.03, 0.035, CONCRETE)
+            box(b, kx + sd * (cw / 2 - 0.02), ky, z0 + 0.5, 0.07, 0.16, H + top - 0.9, GLASS)       # 筒体外侧的一条竖窗
+            box(b, kx, ky, z0 + H + top, cw + 0.06, cd + 0.06, 0.06, FLATROOF)
+            prism(b, kx, ky, z0 + H + top + 0.06, 0.035, rs.uniform(1.0, 2.0), STEEL, n=6)
+        elif st < 0.75 and floors >= 9:
+            # 三段收进：下段占满，中段、上段各往一个角收，两个面始终是平的，另外两个面出台阶
+            TOWER_N["收进写字楼"] = TOWER_N.get("收进写字楼", 0) + 1
+            ax, ay = rs.choice((-1, 1)), rs.choice((-1, 1))
+            z1, z2 = z0 + int(round(nf * 0.55)) * fh, z0 + int(round(nf * 0.82)) * fh
+            w2, d2 = w - 0.75, d - 0.6
+            w3, d3 = w2 - 0.65, d2 - 0.5
+            c2 = (cx + ax * 0.375, cy + ay * 0.3)
+            c3 = (c2[0] + ax * 0.325, c2[1] + ay * 0.25)
+            _curtain(b, cx, cy, w, d, z0, z1, fh, gm, bmat, band, fin)
+            _roof(b, cx, cy, z1, w, d, frame, rs, 0)
+            _curtain(b, c2[0], c2[1], w2, d2, z1, z2, fh, gm, bmat, band, fin)
+            _roof(b, c2[0], c2[1], z2, w2, d2, frame, rs, 0)
+            _curtain(b, c3[0], c3[1], w3, d3, z2, zt, fh, gm, bmat, band, fin)
+            _roof(b, c3[0], c3[1], zt, w3, d3, frame, rs, 1)
+            prism(b, c3[0], c3[1], zt + 0.05, 0.035, rs.uniform(1.2, 2.4), STEEL, n=6)
+        else:
+            TOWER_N["玻璃盒写字楼"] = TOWER_N.get("玻璃盒写字楼", 0) + 1
+            _curtain(b, cx, cy, w, d, z0, zt, fh, gm, bmat, band, fin)
+            _roof(b, cx, cy, zt, w, d, frame, rs, 1)
+            _roofkit(b, cx, cy, zt, w, d, rs, tank=False)
+            if floors >= 9:                                                # 顶上收进的机房层和天线
+                box(b, cx, cy, zt + 0.05, w * 0.58, d * 0.58, 0.62, gm)
+                box(b, cx, cy, zt + 0.67, w * 0.58 + 0.06, d * 0.58 + 0.06, 0.06, frame)
+                prism(b, cx + w * 0.12, cy, zt + 0.73, 0.035, rs.uniform(0.9, 1.9), STEEL, n=6)
     elif rs.random() < 0.55:
-        # 住宅板楼：横向窗带被窗间墙分成一格格的窗，朝南一面挂阳台
-        box(b, cx, cy, z0, w, d, H, wall)
-        for k in range(nf):
-            box(b, cx, cy, z0 + k * fh + 0.11, w + 0.03, d + 0.03, fh * 0.44, GLASS)
-        _face_cols(b, cx, cy, w, d, wall, 0.64, 0.22, 0.035, z0, zt, True)
-        nb = max(2, int(w / 1.25))
-        for j in range(nb):
-            x = cx - w / 2 + (j + 0.5) * w / nb
-            for k in range(1, nf):
-                box(b, x, cy - d / 2 - 0.09, z0 + k * fh - 0.05, w / nb * 0.56, 0.18, 0.16, WHITE_WALL)
-        _roof(b, cx, cy, zt, w, d, wall, rs, 2)
-        prism(b, cx + rs.uniform(-0.3, 0.3) * w, cy + d * 0.22, zt + 0.05, 0.2, 0.3, CONCRETE, n=10)   # 水箱
+        acc = rs.choice((FACADE3, RED_BRICK, FACADE4, WHITE_WALL))
+        if rs.random() < 0.62:
+            # 住宅板楼：进深收窄，南面一列列阳台，北面楼梯间，两头实墙
+            TOWER_N["住宅板楼"] = TOWER_N.get("住宅板楼", 0) + 1
+            db = min(d - 0.66, max(1.5, 0.6 * w))
+            by = cy - d / 2 + 0.34 + db / 2
+            box(b, cx, by, z0, w, db, H, wall)
+            _clad(b, cx, by, w, db, z0, zt, fh, wall, GLASS, sides=(1, 0, 1, 0))
+            for s in (-1, 1):                                              # 山墙上一条竖窗
+                box(b, cx + s * (w / 2 - 0.02), by + rs.uniform(-0.2, 0.2) * db, z0 + 0.45, 0.07, 0.2, H - 0.8, GLASS)
+            box(b, cx, by, zt - 0.07, w + 0.06, db + 0.06, 0.07, acc)      # 檐口一道色带
+            nbay = 2 if w < 3.7 else 3
+            bw_ = w / nbay * 0.5
+            for j in range(nbay):                                          # 阳台：玻璃在里，两侧隔墙，白栏板一层一条
+                x = cx - w / 2 + (j + 0.5) * w / nbay
+                yf = by - db / 2
+                box(b, x, yf - 0.125, z0, bw_, 0.35, H - 0.1, GLASS)
+                for s in (-1, 1):
+                    box(b, x + s * bw_ / 2, yf - 0.145, z0, 0.06, 0.39, H - 0.04, acc)
+                for k in range(nf):
+                    box(b, x, yf - 0.135, z0 + k * fh - 0.02, bw_ + 0.04, 0.37, fh * 0.42, WHITE_WALL)
+            ncore = 1 if w < 3.6 else 2
+            for j in range(ncore):                                         # 楼梯间：凸出北墙，高出屋面
+                x = cx - w / 2 + (j + 0.5) * w / ncore
+                yb = by + db / 2
+                box(b, x, yb + 0.1, z0, 0.62, 0.3, H + 0.42, wall)
+                box(b, x, yb + 0.235, z0 + 0.4, 0.14, 0.05, H - 0.3, GLASS)
+                box(b, x, yb + 0.1, z0 + H + 0.42, 0.68, 0.36, 0.04, FLATROOF)
+            _roof(b, cx, by, zt, w, db, wall, rs, 0)
+            _roofkit(b, cx, by, zt, w, db, rs, solar=True)
+        else:
+            # 住宅塔楼：十字形平面，中间一段高出去
+            TOWER_N["十字住宅"] = TOWER_N.get("十字住宅", 0) + 1
+            da, wb, up = d * 0.56, w * 0.48, fh * rs.choice((1, 2))
+            box(b, cx, cy, z0, w, da, H, wall)
+            _clad(b, cx, cy, w, da, z0, zt, fh, wall, GLASS)
+            box(b, cx, cy, z0, wb, d, H + up, acc if acc is not WHITE_WALL else wall)
+            _clad(b, cx, cy, wb, d, z0, zt + up, fh, acc if acc is not WHITE_WALL else wall, GLASS, pier=0.5, pw=0.16)
+            _roof(b, cx, cy, zt, w, da, wall, rs, 0)
+            _roof(b, cx, cy, zt + up, wb, d, wall, rs, 1)
+            _roofkit(b, cx, cy, zt + up, wb, d, rs, solar=True)
     else:
-        # 塔楼：竖向窗带，楼板线横着压过去；顶上两层收进
+        # 塔楼：竖向窗带，楼板线横着压过去；顶上两层收进，有的再戴一个四坡瓦顶
+        TOWER_N["窗带塔楼"] = TOWER_N.get("窗带塔楼", 0) + 1
         box(b, cx, cy, z0, w, d, H, wall)
         _face_cols(b, cx, cy, w, d, GLASS, 0.72, 0.36, 0.022, z0 + 0.4, zt - 0.2, False)
         for k in range(1, nf):
             box(b, cx, cy, z0 + k * fh - 0.05, w + 0.07, d + 0.07, 0.05, wall)
+        box(b, cx, cy, z0, w + 0.09, d + 0.09, 2 * fh - 0.05, CONCRETE if wall is not FACADE3 else FACADE)    # 两层高的基座
+        box(b, cx, cy, z0 + 0.12, w + 0.11, d + 0.11, fh * 0.9, GLASS)
         _roof(b, cx, cy, zt, w, d, wall, rs, 1)
         cw, cd, chh = w - 0.9, d - 0.9, 2 * fh
         box(b, cx, cy, zt + 0.05, cw, cd, chh, wall)
         box(b, cx, cy, zt + 0.05 + 0.12, cw + 0.03, cd + 0.03, fh * 0.44, GLASS)
         box(b, cx, cy, zt + 0.05 + fh + 0.12, cw + 0.03, cd + 0.03, fh * 0.44, GLASS)
-        box(b, cx, cy, zt + 0.05 + chh, cw + 0.08, cd + 0.08, 0.07, FLATROOF)
+        if rs.random() < 0.5:
+            hip_roof(b, cx, cy, zt + 0.05 + chh, cw + 0.34, cd + 0.34, 0.5 + 0.12 * min(cw, cd),
+                     BRONZE_TILE if rs.random() < 0.5 else DARK_TILE, ridge=0.3, curl=0.03, ridge_beam=False)
+        else:
+            box(b, cx, cy, zt + 0.05 + chh, cw + 0.08, cd + 0.08, 0.07, FLATROOF)
+            prism(b, cx, cy, zt + 0.12 + chh, 0.03, rs.uniform(0.6, 1.3), STEEL, n=6)
 
 def lowrise(b, cx, cy, w, d, nf, z0, rs, pitched=False):
-    """沿街的多层楼：三到七层，窗带加窗间墙，平屋顶。"""
+    """沿街的多层楼：三到七层，窗带加窗间墙。原来四面一样、屋顶一块板；现在长的楼两头多半是实墙的山墙（一条竖窗），
+    一半的楼在朝阳的长面上挂两三列阳台，平屋顶有女儿墙，屋顶上是太阳能热水器或空调外机。
+    rs 的取数次数和原来一样（它是街区自己的随机数，后面还要用来摆绿地、行道树和车）；新加的变化用 r2。"""
     wall = rs.choice((FACADE, FACADE2, FACADE3, FACADE3, RED_BRICK, FACADE4))
+    r2 = random.Random(int(round(cx * 977 + cy * 131)) * 7 + nf)
     fh = 0.36
     H = nf * fh
+    zt = z0 + H
     box(b, cx, cy, z0 - 0.4, w + 0.16, d + 0.16, 0.42, CONCRETE)
     box(b, cx, cy, z0, w, d, H, wall)
-    for k in range(nf):
-        box(b, cx, cy, z0 + k * fh + 0.1, w + 0.03, d + 0.03, fh * 0.42, GLASS)
-    _face_cols(b, cx, cy, w, d, wall, 0.6, 0.2, 0.03, z0, z0 + H, True)
+    along_x = w >= d
+    L, S = max(w, d), min(w, d)
+    blank = r2.random() < 0.55 and L > 1.3 * S
+    balc = r2.random() < 0.5 and nf >= 4
+    _clad(b, cx, cy, w, d, z0, zt, fh, wall, GLASS, sides=(((1, 0, 1, 0) if along_x else (0, 1, 0, 1)) if blank else (1, 1, 1, 1)), pier=0.6, pw=0.2)
+    if blank:
+        for s in (-1, 1):
+            if along_x:
+                box(b, cx + s * (w / 2 - 0.02), cy, z0 + 0.3, 0.07, 0.18, H - 0.5, GLASS)
+            else:
+                box(b, cx, cy + s * (d / 2 - 0.02), z0 + 0.3, 0.18, 0.07, H - 0.5, GLASS)
+    if balc:
+        n = 2 if L < 3.4 else 3
+        bw_ = L / n * 0.46
+        for j in range(n):
+            u = -L / 2 + (j + 0.5) * L / n
+            for k in range(nf):
+                if along_x:                                          # 朝南
+                    box(b, cx + u, cy - d / 2 - 0.07, z0 + k * fh - 0.01, bw_, 0.2, fh * 0.42, WHITE_WALL)
+                else:                                                # 朝东
+                    box(b, cx + w / 2 + 0.07, cy + u, z0 + k * fh - 0.01, 0.2, bw_, fh * 0.42, WHITE_WALL)
     if pitched:
-        hip_roof(b, cx, cy, z0 + H, w + 0.3, d + 0.3, 0.3, BRONZE_TILE if rs.random() < 0.5 else DARK_TILE, ridge=0.78, curl=0.02, ridge_beam=False)
+        hip_roof(b, cx, cy, zt, w + 0.3, d + 0.3, 0.3, BRONZE_TILE if rs.random() < 0.5 else DARK_TILE, ridge=0.78, curl=0.02, ridge_beam=False)
         return
-    box(b, cx, cy, z0 + H, w + 0.08, d + 0.08, 0.07, FLATROOF)
-    box(b, cx + rs.uniform(-0.25, 0.25) * w, cy + rs.uniform(-0.2, 0.2) * d, z0 + H + 0.07, 0.5, 0.42, 0.24, CONCRETE)
+    _roof(b, cx, cy, zt, w, d, wall, r2, 0)
+    box(b, cx + rs.uniform(-0.25, 0.25) * w, cy + rs.uniform(-0.2, 0.2) * d, zt + 0.05, 0.5, 0.42, 0.26, CONCRETE)
+    if not WEB:
+        if balc:                                                     # 住宅：一排太阳能热水器
+            m = max(2, int((L - 0.6) / 0.42))
+            for i in range(m):
+                u = -(m - 1) * 0.21 + i * 0.42
+                if along_x:
+                    box(b, cx + u, cy - d * 0.28, zt + 0.07, 0.28, 0.15, 0.03, PORTAL)
+                else:
+                    box(b, cx - w * 0.28, cy + u, zt + 0.07, 0.15, 0.28, 0.03, PORTAL)
+        else:
+            for i in range(2):
+                box(b, cx + r2.uniform(-0.3, 0.3) * w, cy + r2.uniform(-0.3, 0.3) * d, zt + 0.05, 0.22, 0.2, 0.13, FACADE4)
 
 def car(b, x, y, z, ang, rs):
     body = rs.choice((WHITE_HULL, WHITE_HULL, CAR_GREY, CAR_GREY, CAR_BLACK, CAR_BLUE, BOAT_RED, ROAD_YELLOW))
@@ -4219,6 +4397,12 @@ def feather_forest(i0, i1, seed=2041):
 def build_scene():
     make_variants()
     island()
+    if "--city-only" in argv:                      # 调试：只建岛和现代城区，看楼的做法（街区的取舍和正式的不同；配合 --camfix）
+        random.seed(99)
+        for q in ((6, -80, 70, -58), (46, -58, 72, -22), (6, 46, 70, 76), (46, 16, 72, 46)):
+            city(*q, density=1.0)
+        print("[yc] towers:", TOWER_N)
+        return
     P_r, L_r = polyline(RIVER)
     TX, TY = 12.0, -6.0
     TZ = ground(TX, TY)
@@ -4373,6 +4557,7 @@ def build_scene():
     city(-102, -72, -64, -42, floors=(4, 10))   # 汉阳
     city(-102, 50, -62, 72, floors=(4, 10))
     grow_quarters()                              # 空旷的平地上补新街区
+    print("[yc] towers:", TOWER_N)
     if HOUSES:
         HOUSES[0].build()
     landmarks()                                  # 胜像宝塔、铜雕、纪念碑、红楼前的铜像、晴川饭店、轮渡

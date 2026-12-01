@@ -81,14 +81,15 @@ const MATERIALS = {
   HillRock: { set: 'Rock051', repeat: 0.8, tint: [1.0, 0.97, 0.9], roughness: 0.9 },
   // 黄鹤楼石矶的岩块：每块的深浅、雨痕、苔色在顶点色里，岩石贴图出石纹。
   // 贴图本身很暗，tint 把它提回来（只用顶点色、不用贴图的话，岩块是一块块光滑的浅色板）
-  CragRock: { set: 'Rock051', repeat: 0.55, tint: [2.4, 2.28, 2.0], roughness: 0.92, vertexColors: true, ownTex: true, normalScale: 1.3 },
+  CragRock: { set: 'Rock051', repeat: 0.55, tint: [2.4, 2.28, 2.0], roughness: 0.92, vertexColors: true, normalScale: 1.3 },
   PondGreen: { roughness: 0.06, envMapIntensity: 1.4 },   // 黄鹤楼鹅池的清水：不做镜面反射，靠环境贴图映出天光
   Glass: { metalness: 0.7, roughness: 0.18, envMapIntensity: 1.2 }, RedBrick: { set: 'PavingStones128', normalOnly: true, repeat: 1.5, roughness: 0.85 },
 };
 // 苏州园林（1 单位 = 1 米）的材质
 Object.assign(MATERIALS, {
   FangZhuan: { set: 'PavingStones128', repeat: 0.42, tint: [0.92, 0.94, 0.92], roughness: 0.9 },
-  JieShi: { set: 'PavingStones128', repeat: 0.36, tint: [0.86, 0.86, 0.83], roughness: 0.9 },
+  // 街石的比例原来写的是 0.36，但实际生效的一直是方砖的 0.42（贴图比例曾经是各材质共用的，见 withRepeat）；按看惯的样子定成 0.42
+  JieShi: { set: 'PavingStones128', repeat: 0.42, tint: [0.86, 0.86, 0.83], roughness: 0.9 },
   TaiDi: { set: 'Grass004', repeat: 0.33, tint: [1.35, 1.25, 1.0], roughness: 0.95, vertexColors: true, matte: true },
   ChiDi: { tint: [1, 1, 1], roughness: 0.9, vertexColors: true },
   TaiHuShi: { set: 'Rock051', normalOnly: true, repeat: 0.6, tint: [1.12, 1.12, 1.09], roughness: 0.88, vertexColors: true },
@@ -177,6 +178,16 @@ function weatherPatch(mat, kind, w) {
   mat.customProgramCacheKey = () => 'weather-' + kind;
 }
 
+const repCache = new Map();   // 贴图 → { 比例 → 这个比例专用的克隆 }
+function withRepeat(tex, repeat) {
+  if (!tex) return tex;
+  let m = repCache.get(tex);
+  if (!m) { m = new Map(); repCache.set(tex, m); }
+  let t = m.get(repeat);
+  if (!t) { t = tex.clone(); t.repeat.set(repeat, repeat); t.needsUpdate = true; m.set(repeat, t); }
+  return t;
+}
+
 let MAT_OVERRIDE = {};   // scene.json 的 mat 字段：逐场景覆盖贴图比例等
 async function applyMaterial(mesh) {
   const m = mesh.material; if (!m) return;
@@ -184,6 +195,7 @@ async function applyMaterial(mesh) {
   const spec = (MATERIALS[m.name] || MAT_OVERRIDE[m.name]) ? Object.assign({}, MATERIALS[m.name], MAT_OVERRIDE[m.name]) : null;
   if (!spec) { m.roughness = Math.min(0.95, Math.max(0.35, m.roughness)); return; }
   const mat = new THREE.MeshStandardMaterial({ color: m.color.clone(), roughness: spec.roughness ?? m.roughness, metalness: spec.metalness ?? m.metalness });
+  mat.name = m.name;                 // 留着材质名，调试时好认
   if (spec.tint) mat.color.multiply(new THREE.Color(...spec.tint));
   if (spec.vertexColors && mesh.geometry.attributes.color) mat.vertexColors = true;
   if (spec.envMapIntensity != null) mat.envMapIntensity = spec.envMapIntensity;
@@ -194,11 +206,10 @@ async function applyMaterial(mesh) {
       loadTexture(spec.set + '_NormalGL', { srgb: false }),
       spec.normalOnly || spec.matte ? null : loadTexture(spec.set + '_Roughness', { srgb: false }),
     ]);
-    let [col, nor, rgh] = maps;
-    // 贴图对象是按文件名缓存、各材质共用的，repeat 写在贴图上：同一张图谁最后设谁说了算
-    // （Rock051 的法线图实际都用了切面的 0.14）。ownTex 的材质克隆一份，用自己的比例；别的材质保持原样
-    if (spec.ownTex) [col, nor, rgh] = [col, nor, rgh].map((t) => { if (!t) return t; const c = t.clone(); c.needsUpdate = true; return c; });
-    for (const t of [col, nor, rgh]) if (t) { t.repeat.set(spec.repeat, spec.repeat); }
+    // 贴图比例（repeat）是写在贴图对象上的，而贴图按文件名缓存、各材质共用：原来同一张图谁最后设谁说了算，
+    // 例如所有用 Rock051 法线图的材质（花岗石 1.5、混凝土 1.2、山石 0.6……）实际都用了切面的 0.14。
+    // 现在每种比例各用一份克隆（克隆共用同一张图，显存里还是一份），各材质用自己设定的比例
+    const [col, nor, rgh] = maps.map((t) => withRepeat(t, spec.repeat ?? 1));
     if (col) { mat.map = col; if (spec.gray) mat.color.multiplyScalar(1.0); }
     if (nor) { mat.normalMap = nor; mat.normalScale.set(spec.normalScale ?? 0.7, spec.normalScale ?? 0.7); }
     if (rgh) { mat.roughnessMap = rgh; mat.roughness = 1.0; }

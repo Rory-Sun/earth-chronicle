@@ -220,7 +220,8 @@ GREY_TILE2 = tile_material("HuiWa", (0.33, 0.34, 0.36), (0.46, 0.47, 0.49), roug
 FACADE3 = principled("Facade3", (0.50, 0.54, 0.58), rough=0.75)
 KERB = principled("Kerb", (0.66, 0.65, 0.60), rough=0.9, bevel=0)
 FLAT_ROOF = principled("FlatRoof", (0.26, 0.26, 0.25), rough=0.95, bevel=0)
-ROCK = noise_mix(principled("HillRock", (0.46, 0.44, 0.40), rough=0.9, bevel=0.04), (0.36, 0.34, 0.31), (0.56, 0.54, 0.49), 6.0, detail=5.0, bump=0.5)
+# 山岩：原来是浅灰色（0.46 上下），太阳一照，林窗里是一把发白的圆球。压深到林下岩石的灰褐色
+ROCK = noise_mix(principled("HillRock", (0.31, 0.30, 0.27), rough=0.9, bevel=0.04), (0.23, 0.22, 0.20), (0.40, 0.38, 0.34), 6.0, detail=5.0, bump=0.5)
 HEDGE = principled("Hedge", (0.15, 0.30, 0.11), rough=0.9, bevel=0)
 CARS = [principled(f"Car{i}", c, rough=0.3, coat=0.6, bevel=0) for i, c in enumerate(
     ((0.85, 0.85, 0.85), (0.62, 0.64, 0.67), (0.07, 0.07, 0.08), (0.60, 0.08, 0.06), (0.14, 0.20, 0.40), (0.76, 0.70, 0.58)))]
@@ -452,13 +453,16 @@ nt.links.new(_mix.outputs[0], _out.inputs["Surface"])
 EARTH = principled("EarthCut", (0.40, 0.29, 0.19), rough=0.95, bevel=0)
 nt = EARTH.node_tree
 _p = nt.nodes["Principled BSDF"]
-_c = tex_node(nt, "Rock051", "Color", 0.14, 'Object', noncolor=False)
-_r = tex_node(nt, "Rock051", "Roughness", 0.14, 'Object')
-_d = tex_node(nt, "Rock051", "Displacement", 0.14, 'Object')
+# 切面的纹理（和黄鹤楼同样的改法）：岩石贴图 0.14 → 0.26（原来一张贴图铺七个单位，石纹被放大成糊的色块）；
+# 分层的波纹扭曲 4.0 → 0.8、层厚减半：原来扭曲太大，在切面的每个折面上都成了人字形的折线，像编织物，不像沉积层
+_CUT = [float(v) for v in str(arg("--cut", "0.26,0.8,0.8")).split(",")]
+_c = tex_node(nt, "Rock051", "Color", _CUT[0], 'Object', noncolor=False)
+_r = tex_node(nt, "Rock051", "Roughness", _CUT[0], 'Object')
+_d = tex_node(nt, "Rock051", "Displacement", _CUT[0], 'Object')
 _wv = nt.nodes.new("ShaderNodeTexWave")
 _wv.wave_type = 'BANDS'; _wv.bands_direction = 'Z'
-_wv.inputs["Scale"].default_value = 0.4
-_wv.inputs["Distortion"].default_value = 4.0
+_wv.inputs["Scale"].default_value = _CUT[1]
+_wv.inputs["Distortion"].default_value = _CUT[2]
 _wv.inputs["Detail"].default_value = 3.0
 nt.links.new(texcoord(nt).outputs["Object"], _wv.inputs["Vector"])
 _er = ramp(nt, [(0.15, (1.7, 1.45, 1.1)), (0.5, (2.6, 2.3, 1.8)), (0.85, (3.2, 2.9, 2.4))])
@@ -473,6 +477,12 @@ _crr = ramp(nt, [(0.0, (0, 0, 0)), (0.12, (1, 1, 1))])
 nt.links.new(_cr.outputs["Distance"], _crr.inputs["Fac"])
 _cb = bump_node(nt, _crr.outputs["Color"], 0.8, 0.8)
 tex_bump(nt, _d, 1.2, 0.5, prev_normal=_cb.outputs["Normal"])
+# 背光的切面几乎是纯黑的：沙盘悬在浅色的背景上，朝下、背光的面本该被背景映亮，但背景板对漫反射不可见（否则整个场景被它照平）。
+# 这里让切面按自己的颜色发一点光，补上那份反光
+_CUTGLOW = float(arg("--cutglow", 0.16))
+if _CUTGLOW > 0:
+    nt.links.new(_p.inputs["Base Color"].links[0].from_socket, _p.inputs["Emission Color"])
+    _p.inputs["Emission Strength"].default_value = _CUTGLOW
 # 远景空气透视：按视距把表面向雾色混合（只对相机光线生效，比体积雾便宜得多）
 def add_fog(mat, near=250.0, far=480.0, maxf=0.12, color=(0.84, 0.92, 0.96)):
     nt = mat.node_tree
@@ -909,6 +919,37 @@ def terrain(x, y):
 def ground(x, y):
     return terrain(x, y)[0]
 
+# 台地：建在坡上的殿、亭、院落，脚下的地形削平成一块台地（只改地形网格，terrain() / ground() 不动）。
+# 原来建筑的高度取四角里最高的地面，台基只往下埋半个单位：坡上的殿低的一侧悬空，净慈寺的院子前半截悬在八个单位高的空中。
+# 种树、修路的判断都用 ground()，判断不变、随机数的消耗就不变；只有摆放的高度用 surface()。
+PADS = []          # (x0, y0, x1, y1, z)
+PAD_BLEND = 1.4    # 台地边缘到原地形的过渡宽度
+SITE_Z = {}        # 各处建筑的台地高度（plan_sites() 填）
+def pad_site(key, cx, cy, hx, hy, frac=0.45, margin=0.35, zmin=0.34):
+    """在 (cx, cy) ± (hx, hy) 上定一块台地：高度取四角和中心地面的低处往上 frac（半挖半填）。坡度很小的地方不做台地。"""
+    gs = [max(zmin, ground(cx + sx * hx, cy + sy * hy)) for sx in (-1, 0, 1) for sy in (-1, 0, 1)]
+    lo, hi = min(gs), max(gs)
+    if hi - lo < 0.25:
+        SITE_Z[key] = None
+        return None
+    z = lo + frac * (hi - lo)
+    PADS.append((cx - hx - margin, cy - hy - margin, cx + hx + margin, cy + hy + margin, z))
+    SITE_Z[key] = z
+    return z
+def terrain_geo(x, y):
+    """地形网格实际用的高度：terrain() 加上台地。"""
+    z, k = terrain(x, y)
+    for (x0, y0, x1, y1, zp) in PADS:
+        dd = math.hypot(max(x0 - x, 0.0, x - x1), max(y0 - y, 0.0, y - y1))
+        if dd < PAD_BLEND:
+            t = smooth01(1.0 - dd / PAD_BLEND)
+            z = z + (zp - z) * t
+            if t > 0.5:
+                k = 'land'
+    return z, k
+def surface(x, y):
+    return terrain_geo(x, y)[0]
+
 # ----------------------------------------------------------------------------- 岛屿地形 + 切面 + 湖水
 ISL = (-98.0, -86.0, 86.0, 84.0)
 E_SUP = 0.6
@@ -932,7 +973,7 @@ def island():
             ins = rho <= 1.0
             if not ins:
                 x, y = cx + (x - cx) / rho, cy + (y - cy) / rho
-            z, k = terrain(x, y)
+            z, k = terrain_geo(x, y)
             verts.append((x, y, z)); kinds.append(k); inside.append(ins)
     faces, mats = [], []
     for j in range(ny - 1):
@@ -1246,10 +1287,11 @@ def plant(kind, x, y, s=1.0, z=None):
     if isl_rho(x, y)[0] > 0.975:   # 岛缘之外不种树（避免悬空）
         return None
     if z is None:
-        z = ground(x, y) - 0.03
+        z = surface(x, y) - 0.03
     if WEB:
         hh = s * TREE_H[kind] * random.uniform(0.9, 1.1)
         PLANTS.append([kind, random.randrange(len(LIB_TREES[kind])), round(x, 2), round(y, 2), round(z + 0.03, 2), round(hh, 2), round(random.uniform(0, 6.28), 2)])
+        PLANT_REG.append((x, y, len(PLANTS) - 1))
         N_PLANTS += 1
         return None
     me, h, z0 = random.choice(VARIANTS[kind])
@@ -1259,8 +1301,26 @@ def plant(kind, x, y, s=1.0, z=None):
     ob.location = (x, y, z - z0 * k)
     ob.rotation_euler = (0, 0, random.uniform(0, 6.28))
     COL.objects.link(ob)
+    PLANT_REG.append((x, y, ob))
     N_PLANTS += 1
     return ob
+
+PLANT_REG = []   # 已种的树 (x, y, 物体或 PLANTS 下标)
+CLEAR = []       # 挪了位置的建筑的新占地 (x0, y0, x1, y1)：种完树以后把压在下面的树拿掉
+def clear_plants():
+    """建筑挪了位置，避让范围却仍登记在原处（见 _keepz），新位置上可能已经种了树：全部种完以后拿掉。"""
+    global N_PLANTS
+    n = 0
+    for i, (x, y, o) in enumerate(PLANT_REG):
+        if o is None or not any(x0 < x < x1 and y0 < y < y1 for (x0, y0, x1, y1) in CLEAR):
+            continue
+        if WEB:
+            PLANTS[o] = None
+        else:
+            bpy.data.objects.remove(o, do_unlink=True)
+        PLANT_REG[i] = (x, y, None)
+        n += 1; N_PLANTS -= 1
+    print(f"[wl] plants removed under moved buildings: {n}")
 
 def lotus_patch(cx, cy, R, n, b=None):
     own = b is None
@@ -1410,19 +1470,32 @@ def zigzag(b, pts, w=0.45, z=0.28):
 
 # ----------------------------------------------------------------------------- 江南建筑
 def base_z(cx, cy, w, d):
-    return max(ground(cx + sx * w / 2, cy + sy * d / 2) for sx in (-1, 1) for sy in (-1, 1)) - 0.06
+    return max(surface(cx + sx * w / 2, cy + sy * d / 2) for sx in (-1, 1) for sy in (-1, 1)) - 0.06
 
 BS = 1.4   # 建筑整体放大系数（沙盘比例下让楼阁读得清）
+FOOT = []  # 每座殿、亭的占地：(名字, cx, cy, 屋顶半宽, 屋顶半深, 台基半宽, 台基半深)，建完以后自检有没有互相穿插、有没有立在水里
+
+def _keepz(kz, x, y, r):
+    """殿、亭的避让范围。kz=None 照常登记；kz=(x, y, r) 登记成给定的（挪了位置、改了大小的建筑仍登记原来的范围：
+    避让范围一变，种树时的判断跟着变，随机数的消耗就变，整个沙盘的树都会换位置）；kz=False 不登记。"""
+    if kz is None:
+        keep(x, y, r)
+    elif kz:
+        keep(*kz)
 
 def hall_jn(b, cx, cy, w, d, h, roof=DARK_TILE, wall=WHITE_WALL, double=False, z0=None, plat=0.14,
-            roof_h=None, stair=False, ridge=0.6, plat_mat=GRANITE, col_mat=COLUMN):
+            roof_h=None, stair=False, ridge=0.6, plat_mat=GRANITE, col_mat=COLUMN, kz=None, name="殿"):
     w, d, h = w * BS, d * BS, h * BS
+    foot = 0.5
     if z0 is None:
         z0 = base_z(cx, cy, w + 0.6, d + 0.6)
-    keep(cx, cy, max(w, d) * 0.7 + 0.5)
+        # 台基往下一直埋到四角里最低的地面以下（水里的埋到湖底）：原来只埋半个单位，坡上低的一侧是悬空的
+        foot = max(0.5, z0 - min(surface(cx + sx * (w + 0.5) / 2, cy + sy * (d + 0.5) / 2) for sx in (-1, 1) for sy in (-1, 1)) + 0.3)
+    _keepz(kz, cx, cy, max(w, d) * 0.7 + 0.5)
     z = z0
     pw, pd = w + 0.5, d + 0.5
-    box(b, cx, cy, z - 0.5, pw, pd, plat + 0.5, plat_mat)
+    FOOT.append((name, cx, cy, w / 2 + 0.35 + 0.1 * h, d / 2 + 0.35 + 0.1 * h, pw / 2, pd / 2))
+    box(b, cx, cy, z - foot, pw, pd, plat + foot, plat_mat)
     if stair:
         stairs(b, cx, cy - pd / 2, z, min(w * 0.4, 1.6), plat)
     z += plat
@@ -1454,12 +1527,15 @@ def hall_jn(b, cx, cy, w, d, h, roof=DARK_TILE, wall=WHITE_WALL, double=False, z
         hip_roof(b, cx, cy, z + h + 0.06, w + 2 * over, d + 2 * over, roof_h, roof, ridge=ridge)
     return z0
 
-def pavilion_jn(b, cx, cy, r, h, n=6, z0=None, double=False, roof=DARK_TILE, plat=0.18, phase=0.0):
+def pavilion_jn(b, cx, cy, r, h, n=6, z0=None, double=False, roof=DARK_TILE, plat=0.18, phase=0.0, kz=None, name="亭"):
     r, h = r * BS, h * BS
+    foot = 0.5
     if z0 is None:
         z0 = base_z(cx, cy, r * 2, r * 2)
-    keep(cx, cy, r + 0.8)
-    prism(b, cx, cy, z0 - 0.5, r + 0.4, plat + 0.5, GRANITE, n=n, phase=phase)
+        foot = max(0.5, z0 - min(surface(cx + sx * r, cy + sy * r) for sx in (-1, 1) for sy in (-1, 1)) + 0.3)
+    _keepz(kz, cx, cy, r + 0.8)
+    FOOT.append((name, cx, cy, (r + 0.55) * 0.9, (r + 0.55) * 0.9, (r + 0.4) * 0.9, (r + 0.4) * 0.9))
+    prism(b, cx, cy, z0 - foot, r + 0.4, plat + foot, GRANITE, n=n, phase=phase)
     z = z0 + plat
     for i in range(n):
         a = 2 * math.pi * i / n + phase
@@ -1473,6 +1549,36 @@ def pavilion_jn(b, cx, cy, r, h, n=6, z0=None, double=False, roof=DARK_TILE, pla
     else:
         poly_roof(b, cx, cy, z + h, r + 0.55, h * 0.8, n, roof)
     return z0
+
+def eave_ring(b, cx, cy, z, r_out, r_in, rise, n, mat, curl, flare, seg=6):
+    """n 边形的一圈腰檐：檐口分段，越靠近檐角抬得越高、伸得越远（按三次方收在角上，中段平直），屋面自檐口到上沿略微下凹。
+    原来是一个直壁的棱台（cone），檐口是直线，檐角不翘。返回檐口和上沿各个角的位置（接戗脊用）。"""
+    if WEB:
+        seg = 2
+    m = n * seg
+    def ring(r, zz, cu, fl, sag=0.0):
+        pts = []
+        for k in range(n):
+            a0, a1 = 2 * math.pi * k / n, 2 * math.pi * (k + 1) / n
+            for j in range(seg):
+                t = j / seg
+                s = abs(2 * t - 1) ** 3
+                x = (1 - t) * math.cos(a0) + t * math.cos(a1)
+                y = (1 - t) * math.sin(a0) + t * math.sin(a1)
+                rr = r + fl * s
+                pts.append((cx + rr * x, cy + rr * y, zz + cu * s - sag))
+        return pts
+    outer = ring(r_out, z, curl, flare)
+    mid = ring((r_out + r_in) / 2, z + rise * 0.5, curl * 0.3, flare * 0.3, sag=0.12 * rise)
+    inner = ring(r_in, z + rise, 0.0, 0.0)
+    top = outer + mid + inner
+    faces = []
+    for i in range(m):
+        j = (i + 1) % m
+        faces.append((i, j, m + j, m + i))
+        faces.append((m + i, m + j, 2 * m + j, 2 * m + i))
+    _shell(b, top, faces, m, mat, t=0.07)
+    return [outer[k * seg] for k in range(n)], [inner[k * seg] for k in range(n)]
 
 def pagoda(b, cx, cy, z0, stories, r0, sh, shrink=0.9, body=BRICK, roof=BRONZE_TILE, eave=0.7, slim=False):
     keep(cx, cy, r0 + 3)
@@ -1490,11 +1596,9 @@ def pagoda(b, cx, cy, z0, stories, r0, sh, shrink=0.9, body=BRICK, roof=BRONZE_T
             for k in range(8):
                 a = 2 * math.pi * (k + 0.5) / 8
                 box(b, cx + (r - 0.02) * math.cos(a), cy + (r - 0.02) * math.sin(a), z + 0.25, 0.22, 0.22, sh * 0.5, LATTICE)
-        cone(b, cx, cy, z + sh - 0.06, r + eave, r * 0.8, 0.34, roof, n=8)
-        for k in range(8):
-            a = 2 * math.pi * k / 8
-            rod(b, (cx + (r + eave) * math.cos(a), cy + (r + eave) * math.sin(a), z + sh - 0.06),
-                (cx + r * 0.8 * math.cos(a), cy + r * 0.8 * math.sin(a), z + sh + 0.28), 0.03, RIDGE, lift=0.01)
+        oc, ic = eave_ring(b, cx, cy, z + sh - 0.06, r + eave, r * 0.8, 0.34, 8, roof, curl=0.40 * eave, flare=0.14 * eave)
+        for k in range(8):                                             # 戗脊：从翘起的檐角接到上沿
+            rod(b, oc[k], ic[k], 0.03 if slim else 0.045, RIDGE, lift=0.01)
         z += sh + 0.26
         r *= shrink
     poly_roof(b, cx, cy, z - 0.02, r + eave * 0.95, r * 1.1 + 0.5, 8, roof, finial=False)
@@ -1535,10 +1639,27 @@ def house(x, y, w, d, h, ang, wall=WHITE_WALL, roof=DARK_TILE, flat=False, floor
     b.build(loc=(x, y, 0), rot=ang)
     keep(x, y, max(w, d) * 0.7)
 
-def compound(b, cx, cy, w, d, wall_mat, nh=3, roof=DARK_TILE, z0=None, gate=True):
+def _compound_old_keeps(cx, cy, w, d, nh):
+    """原来的 compound() 登记的避让范围（照原样登记，种树的判断才不变）。"""
+    keep(cx, cy, max(w, d) * 0.72)
+    kh = lambda x, y, ww, dd: keep(x, y, max(ww * BS, dd * BS) * 0.7 + 0.5)
+    kh(cx, cy - d / 2, min(2.4, w * 0.4), 1.2)
+    for i in range(nh):
+        kh(cx, cy - d / 2 + d * (i + 0.5) / nh + 0.3, min(w - 1.6, 2.6 + 1.0 * i), 1.6 + 0.3 * i)
+    for sx in (-1, 1):
+        kh(cx + sx * (w / 2 - 1.1), cy, 1.4, min(d * 0.45, 5.0))
+
+def compound(b, cx, cy, w, d, wall_mat, halls, face=-1, roof=DARK_TILE, z0=None, side=None, tag="院"):
+    """院落：一圈围墙，门殿骑在正面的墙上，殿沿中轴线自前往后排。
+    halls = [(宽, 深, 高, 是否重檐), ...]，是成品尺寸（不再乘 BS）；face = 门朝哪边（-1 朝南，+1 朝北）；
+    side = (宽, 深, 高)：最后一座殿（正殿）两侧各一座配殿，三座并排。
+    原来的写法是把三座殿按院深三等分硬摆进去，建筑整体放大 1.4 倍以后院子没跟着放大：
+    殿与殿、殿与配殿的屋檐互相切进去（自检出过 26 处）。现在按屋檐的实际进深排，排不下就报错。
+    这里的殿都不登记避让范围（调用的地方用 _compound_old_keeps 登记原来的）。"""
     if z0 is None:
         z0 = base_z(cx, cy, w, d)
-    keep(cx, cy, max(w, d) * 0.72)
+    zlo = min(surface(cx + sx * (w / 2 + 0.2), cy + sy * (d / 2 + 0.2)) for sx in (-1, 0, 1) for sy in (-1, 0, 1))
+    box(b, cx, cy, min(zlo, z0) - 0.4, w + 0.5, d + 0.5, z0 - min(zlo, z0) + 0.4 - 0.02, GRANITE)       # 院子的石台（坡上的一侧是一道挡墙）
     for (x0, y0, x1, y1) in ((cx - w / 2, cy - d / 2, cx + w / 2, cy - d / 2), (cx - w / 2, cy + d / 2, cx + w / 2, cy + d / 2),
                              (cx - w / 2, cy - d / 2, cx - w / 2, cy + d / 2), (cx + w / 2, cy - d / 2, cx + w / 2, cy + d / 2)):
         # 东西向的两道墙通长，南北向的两道夹在中间：四角不再有两道墙重叠、面共面（渲染出来是黑块）
@@ -1547,15 +1668,27 @@ def compound(b, cx, cy, w, d, wall_mat, nh=3, roof=DARK_TILE, z0=None, gate=True
         dd = 0.3 if horiz else abs(y1 - y0) - 0.3
         box(b, (x0 + x1) / 2, (y0 + y1) / 2, z0 - 0.3, ww, dd, 0.3 + 0.7, wall_mat)
         box(b, (x0 + x1) / 2, (y0 + y1) / 2, z0 + 0.7, ww + 0.14, dd + (0.14 if horiz else -0.14), 0.1, DARK_TILE)
-    if gate:
-        hall_jn(b, cx, cy - d / 2, min(2.4, w * 0.4), 1.2, 0.9, roof=roof, wall=wall_mat, z0=z0, plat=0.1)
-    for i in range(nh):
-        t = (i + 0.5) / nh
-        hw = min(w - 1.6, 2.6 + 1.0 * i)
-        hall_jn(b, cx, cy - d / 2 + d * t + 0.3, hw, 1.6 + 0.3 * i, 1.0 + 0.25 * i, roof=roof, wall=wall_mat,
-                z0=z0, double=(i == nh - 1), stair=True)
-    for sx in (-1, 1):
-        hall_jn(b, cx + sx * (w / 2 - 1.1), cy, 1.4, min(d * 0.45, 5.0), 0.8, roof=roof, wall=wall_mat, z0=z0, plat=0.08, ridge=0.8)
+    def H(x, y, W, D, Hh, double=False, stair=False, plat=0.14, nm="殿"):
+        hall_jn(b, x, y, W / BS, D / BS, Hh / BS, roof=roof, wall=wall_mat, z0=z0, double=double, stair=stair, plat=plat, kz=False, name=tag + nm)
+    over = lambda Hh: 0.35 + 0.1 * Hh
+    H(cx, cy + face * d / 2, min(3.0, 0.3 * w), 1.2, 1.0, plat=0.1, nm="门")
+    cur = 0.6 + over(1.0)                                         # 门殿屋檐伸进院里多少
+    R = [D + 2 * over(Hh) for (W, D, Hh, dbl) in halls]
+    gap = (d - cur - 0.25 - sum(R)) / len(halls)
+    assert gap >= 0.3, f"{tag}: 院深 {d} 排不下这几座殿（每进院子只剩 {gap:.2f}）"
+    for i, (W, D, Hh, dbl) in enumerate(halls):
+        assert W / 2 + over(Hh) <= w / 2 - 0.2, f"{tag}: 第 {i + 1} 座殿比院子宽"
+        cur += gap
+        y = cy + face * (d / 2 - cur - R[i] / 2)
+        H(cx, y, W, D, Hh, double=dbl, stair=(face < 0), nm=f"{i + 1}")
+        if side and i == len(halls) - 1:
+            sw, sd, sh = side
+            sx_ = W / 2 + over(Hh) + 0.3 + sw / 2 + over(sh)
+            assert sx_ + sw / 2 + over(sh) <= w / 2 - 0.12, f"{tag}: 配殿排不下"
+            for sg in (-1, 1):
+                H(cx + sg * sx_, y - face * 0.1, sw, sd, sh, plat=0.1, nm="配")
+        cur += R[i]
+    CLEAR.append((cx - w / 2 - 0.9, cy - d / 2 - 0.9, cx + w / 2 + 0.9, cy + d / 2 + 0.9))
     return z0
 
 def stone_lantern(b, x, y):
@@ -1596,57 +1729,196 @@ def _tower_roof(b, cx, cy, zt, w, d, rim, rs, n_box):
         box(b, mx, my, zt + 0.05, mw, md, 0.22 + 0.11 * j, T_PLANT if j % 2 == 0 else T_GREY)
 
 T_FH = 0.5   # 高楼层高
+TOWER_N = {}  # 各种楼型建了几栋（日志里看分布）
+def _tn(k):
+    TOWER_N[k] = TOWER_N.get(k, 0) + 1
+
+# 高楼原来三种做法都是直上直下的方盒子，四个立面一模一样。楼在成图里只有几十个像素高，读得出来的是轮廓和阴影，
+# 所以改的是体量（和黄鹤楼同样的思路）。街区的随机数 rs 后面还要用来摆别的楼、绿地和行道树：
+# 这几个函数里 rs 的取数次数和顺序一个不变，新加的变化都用按位置定种子的 r2，别处才不会跟着变。
+def _r2(cx, cy, nf):
+    return random.Random(int(round(cx * 977 + cy * 131)) * 5 + nf)
+
+def _clad(b, cx, cy, w, d, zb, zt, fh, wall, glass, sides=(1, 1, 1, 1), pier=0.58, pw=0.2, piers=True):
+    """给一个方盒体量开窗：每层一条玻璃带，只在 sides 标出的面上露出来（南 -y、东 +x、北 +y、西 -x），
+    其余的面缩在墙里，是实墙（板楼的山墙）；露出的面上再排窗间墙。一层一个盒子，不因为分面多出几何。"""
+    s0, s1, s2, s3 = sides
+    e_, r_ = 0.016, 0.03
+    x0, x1 = cx - w / 2 - (e_ if s3 else -r_), cx + w / 2 + (e_ if s1 else -r_)
+    y0, y1 = cy - d / 2 - (e_ if s0 else -r_), cy + d / 2 + (e_ if s2 else -r_)
+    nf = max(1, int(round((zt - zb) / fh)))
+    f = (zt - zb) / nf
+    for k in range(nf):
+        box(b, (x0 + x1) / 2, (y0 + y1) / 2, zb + k * f + 0.26 * f, x1 - x0, y1 - y0, 0.46 * f, glass)
+    if not piers:
+        return
+    def col(ln, fixed, along_x):
+        n = max(2, int(round(ln / pier)) + 1)
+        for k in range(n):
+            u = -ln / 2 + 0.02 + pw / 2 + (ln - 0.04 - pw) * k / (n - 1)
+            if along_x:
+                box(b, cx + u, fixed, zb, pw, 0.07, zt - zb, wall)
+            else:
+                box(b, fixed, cy + u, zb, 0.07, pw, zt - zb, wall)
+    if s0: col(w, cy - d / 2, True)
+    if s2: col(w, cy + d / 2, True)
+    if s1: col(d, cx + w / 2, False)
+    if s3: col(d, cx - w / 2, False)
+
+def _curtain(b, cx, cy, w, d, zb, zt, gm, frame, band, fin):
+    """玻璃幕墙的一段体量：玻璃盒子，每层一道楼板线（band 是线的高度），竖梃间距 fin（0 = 不要）。"""
+    box(b, cx, cy, zb, w, d, zt - zb, gm)
+    nf = max(1, int(round((zt - zb) / T_FH)))
+    f = (zt - zb) / nf
+    for k in range(1, nf + 1):
+        box(b, cx, cy, zb + k * f - band, w + 0.03, d + 0.03, band, frame)
+    if fin > 0:
+        _face_cols(b, cx, cy, w, d, frame, fin, 0.06, 0.03, zb, zt, True)
+
 def tower_glass(b, cx, cy, w, d, nf, z0, rs):
-    """玻璃幕墙写字楼：蓝灰/灰绿玻璃，每层一道楼板线，竖梃；高的顶上有收进的机房层和天线。"""
+    """玻璃幕墙写字楼。三种体量：玻璃楼身旁边立一个实墙的核心筒（比楼身高一截）；分三段往一个角收进；整块玻璃体加屋顶机房。
+    楼板线只用铝框的颜色、不加粗到 0.1 以上：黄鹤楼试过 0.16 高的白色窗下墙，缩到成图的大小整栋楼成了白盒子。"""
     H = nf * T_FH
     zt = z0 + H
     gm = CURTAIN_B if rs.random() < 0.6 else CURTAIN_G
     frame = T_FRAME if rs.random() < 0.6 else T_GREY
-    box(b, cx, cy, z0, w, d, H, gm)
-    for k in range(1, nf + 1):
-        box(b, cx, cy, z0 + k * T_FH - 0.06, w + 0.03, d + 0.03, 0.06, frame)
-    _face_cols(b, cx, cy, w, d, frame, 0.62, 0.06, 0.03, z0, zt, True)
-    if nf >= 8:
-        _tower_roof(b, cx, cy, zt, w, d, frame, rs, 0)
-        box(b, cx, cy, zt + 0.05, w * 0.56, d * 0.56, 0.5, gm)
-        box(b, cx, cy, zt + 0.55, w * 0.56 + 0.06, d * 0.56 + 0.06, 0.05, frame)
-        prism(b, cx + w * 0.1, cy, zt + 0.6, 0.03, rs.uniform(0.7, 1.3), T_FRAME, n=6)
+    r2 = _r2(cx, cy, nf)
+    st, sp, fn = r2.random(), r2.random(), r2.random()
+    band = 0.10 if sp < 0.25 else 0.06
+    fin = 0.0 if (sp < 0.25 and fn < 0.6) else (0.34 if fn > 0.75 else 0.62)
+    def top(tx, ty, tw, td, tz):
+        """屋顶：rs 的取数和原来一样（高的没有设备间、有一根天线；矮的两个设备间）。返回天线的高度。"""
+        if nf >= 8:
+            _tower_roof(b, tx, ty, tz, tw, td, frame, rs, 0)
+            return rs.uniform(0.7, 1.3)
+        _tower_roof(b, tx, ty, tz, tw, td, frame, rs, 2)
+        return 0.0
+    if st < 0.42 and nf >= 6:
+        _tn("核心筒写字楼")
+        sd, sy_ = r2.choice((-1, 1)), r2.choice((-1, 1))
+        cw, cd, up = w * 0.27, d * 0.72, r2.uniform(0.45, 0.8)
+        sw = w - cw + 0.06
+        sx = cx - sd * (cw - 0.06) / 2
+        _curtain(b, sx, cy, sw, d, z0, zt, gm, frame, band, fin)
+        mast = top(sx, cy, sw, d, zt)
+        kx, ky = cx + sd * (w - cw) / 2, cy + sy_ * (d - cd) / 2 * 0.6
+        core = T_BRICK if gm is CURTAIN_G else T_BEIGE               # 筒体用和玻璃分得开的面材
+        box(b, kx, ky, z0, cw, cd, H + up, core)
+        for k in range(3, nf, 3):                                     # 每三层一道分缝线
+            box(b, kx, ky, z0 + k * T_FH - 0.02, cw + 0.03, cd + 0.03, 0.03, T_FRAME)
+        box(b, kx + sd * (cw / 2 - 0.02), ky, z0 + 0.45, 0.07, 0.14, H + up - 0.8, WIN_GLASS)
+        box(b, kx, ky, z0 + H + up, cw + 0.06, cd + 0.06, 0.05, T_ROOF)
+        if mast:
+            prism(b, kx, ky, z0 + H + up + 0.05, 0.03, mast, T_FRAME, n=6)
+    elif st < 0.74 and nf >= 8:
+        _tn("收进写字楼")
+        ax, ay = r2.choice((-1, 1)), r2.choice((-1, 1))
+        z1, z2 = z0 + int(round(nf * 0.55)) * T_FH, z0 + int(round(nf * 0.82)) * T_FH
+        w2, d2 = w - 0.6, d - 0.5
+        w3, d3 = w2 - 0.5, d2 - 0.45
+        c2 = (cx + ax * 0.3, cy + ay * 0.25)
+        c3 = (c2[0] + ax * 0.25, c2[1] + ay * 0.225)
+        _curtain(b, cx, cy, w, d, z0, z1, gm, frame, band, fin)
+        _curtain(b, c2[0], c2[1], w2, d2, z1, z2, gm, frame, band, fin)
+        _curtain(b, c3[0], c3[1], w3, d3, z2, zt, gm, frame, band, fin)
+        for (tx, ty, tw, td, tz) in ((cx, cy, w, d, z1), (c2[0], c2[1], w2, d2, z2)):     # 两层露台：屋面 + 女儿墙（不动 rs）
+            box(b, tx, ty, tz, tw + 0.04, td + 0.04, 0.05, T_ROOF)
+            for sg in (-1, 1):
+                box(b, tx, ty + sg * (td / 2 + 0.005), tz, tw + 0.08, 0.07, 0.15, frame)
+                box(b, tx + sg * (tw / 2 + 0.005), ty, tz, 0.07, td - 0.06, 0.15, frame)
+        mast = top(c3[0], c3[1], w3, d3, zt)
+        if mast:
+            prism(b, c3[0], c3[1], zt + 0.05, 0.03, mast + 0.4, T_FRAME, n=6)
     else:
-        _tower_roof(b, cx, cy, zt, w, d, frame, rs, 2)
+        _tn("玻璃盒写字楼")
+        _curtain(b, cx, cy, w, d, z0, zt, gm, frame, band, fin)
+        mast = top(cx, cy, w, d, zt)
+        if nf >= 8:
+            box(b, cx, cy, zt + 0.05, w * 0.56, d * 0.56, 0.5, gm)
+            box(b, cx, cy, zt + 0.55, w * 0.56 + 0.06, d * 0.56 + 0.06, 0.05, frame)
+            prism(b, cx + w * 0.1, cy, zt + 0.6, 0.03, mast, T_FRAME, n=6)
 
 def tower_slab(b, cx, cy, w, d, nf, z0, rs, wall):
-    """住宅板楼：横向窗带被窗间墙分成一格格的窗，朝南一面逐层挂阳台，屋顶有设备间和水箱。"""
+    """住宅板楼：朝南是一列列凸出来的阳台（玻璃在里，两侧隔墙，栏板一层一条），背面是凸出屋面的楼梯间，
+    两头的山墙是实墙、只有一条竖窗，檐口一道色带，屋顶有设备间、水箱和成排的太阳能热水器。"""
+    _tn("住宅板楼")
     H = nf * T_FH
     zt = z0 + H
+    r2 = _r2(cx, cy, nf)
+    acc = r2.choice((T_BRICK, T_GREY, T_BEIGE, T_BRICK))
+    if acc is wall:
+        acc = T_GREY
     box(b, cx, cy, z0, w, d, H, wall)
-    for k in range(nf):
-        box(b, cx, cy, z0 + k * T_FH + 0.13, w + 0.03, d + 0.03, T_FH * 0.46, WIN_GLASS)
-    _face_cols(b, cx, cy, w, d, wall, 0.58, 0.2, 0.035, z0, zt, True)
-    nb = max(2, int(w / 1.1))
+    _clad(b, cx, cy, w, d, z0, zt, T_FH, wall, WIN_GLASS, sides=(1, 0, 1, 0))
+    for sg in (-1, 1):
+        box(b, cx + sg * (w / 2 - 0.02), cy + r2.uniform(-0.2, 0.2) * d, z0 + 0.4, 0.07, 0.18, H - 0.7, WIN_GLASS)
+    box(b, cx, cy, zt - 0.06, w + 0.06, d + 0.06, 0.06, acc)
+    nb = max(2, int(w / 1.3))
+    bw_ = w / nb * 0.5
     for j in range(nb):
         x = cx - w / 2 + (j + 0.5) * w / nb
-        for k in range(1, nf):
-            box(b, x, cy - d / 2 - 0.08, z0 + k * T_FH - 0.04, w / nb * 0.6, 0.16, 0.16, BALCONY)
+        yf = cy - d / 2
+        box(b, x, yf - 0.09, z0, bw_, 0.28, H - 0.1, WIN_GLASS)
+        for sg in (-1, 1):
+            box(b, x + sg * bw_ / 2, yf - 0.105, z0, 0.06, 0.31, H - 0.04, acc)
+        for k in range(nf):
+            box(b, x, yf - 0.10, z0 + k * T_FH - 0.02, bw_ + 0.04, 0.30, T_FH * 0.42, BALCONY)
+    nc = 1 if w < 3.2 else 2
+    for j in range(nc):
+        x = cx - w / 2 + (j + 0.5) * w / nc
+        yb = cy + d / 2
+        box(b, x, yb + 0.07, z0, 0.56, 0.24, H + 0.36, wall)
+        box(b, x, yb + 0.175, z0 + 0.4, 0.13, 0.05, H - 0.3, WIN_GLASS)
+        box(b, x, yb + 0.07, z0 + H + 0.36, 0.62, 0.30, 0.04, T_ROOF)
     _tower_roof(b, cx, cy, zt, w, d, wall, rs, 2)
     prism(b, cx + rs.uniform(-0.3, 0.3) * w, cy + d * 0.12, zt + 0.05, 0.16, 0.26, T_PLANT, n=8)   # 水箱
+    if not WEB:
+        m = max(2, int((w - 0.6) / 0.4))
+        for i in range(m):
+            box(b, cx - (m - 1) * 0.2 + i * 0.4, cy - d * 0.27, zt + 0.07, 0.26, 0.14, 0.03, WIN_GLASS)
 
 def tower_strip(b, cx, cy, w, d, nf, z0, rs, wall):
-    """塔楼：竖向窗带，楼板线横着压过去；顶上两层收进。"""
+    """塔楼：竖向窗带，楼板线横着压过去；两层高的基座；顶上两层收进，一半再戴一个四坡瓦顶（"平改坡"），另一半是十字形平面的住宅塔楼。"""
     H = nf * T_FH
     zt = z0 + H
+    r2 = _r2(cx, cy, nf)
+    kind = r2.random()
+    if kind < 0.4:
+        _tn("十字住宅")
+        da, wb, up = d * 0.58, w * 0.5, T_FH * r2.choice((1, 2))
+        acc = r2.choice((T_BRICK, T_GREY, wall))
+        box(b, cx, cy, z0, w, da, H, wall)
+        _clad(b, cx, cy, w, da, z0, zt, T_FH, wall, WIN_GLASS)
+        box(b, cx, cy, z0, wb, d, H + up, acc)
+        _clad(b, cx, cy, wb, d, z0, zt + up, T_FH, acc, WIN_GLASS, pier=0.46, pw=0.15)
+        _tower_roof(b, cx, cy, zt, w, da, wall, rs, 0)
+        box(b, cx, cy, zt + up, wb + 0.04, d + 0.04, 0.05, T_ROOF)
+        for sg in (-1, 1):
+            box(b, cx, cy + sg * (d / 2 + 0.005), zt + up, wb + 0.08, 0.07, 0.15, acc)
+            box(b, cx + sg * (wb / 2 + 0.005), cy, zt + up, 0.07, d - 0.06, 0.15, acc)
+        prism(b, cx, cy + d * 0.2, zt + up + 0.05, 0.16, 0.26, T_PLANT, n=8)
+        return
+    _tn("窗带塔楼")
     box(b, cx, cy, z0, w, d, H, wall)
     _face_cols(b, cx, cy, w, d, WIN_GLASS, 0.66, 0.34, 0.02, z0 + 0.35, zt - 0.15, False)
     for k in range(1, nf):
         box(b, cx, cy, z0 + k * T_FH - 0.04, w + 0.07, d + 0.07, 0.045, wall)
+    box(b, cx, cy, z0, w + 0.09, d + 0.09, 2 * T_FH - 0.04, T_GREY if wall is not T_GREY else T_BEIGE)   # 两层高的基座
+    box(b, cx, cy, z0 + 0.12, w + 0.11, d + 0.11, T_FH * 0.8, WIN_GLASS)
     _tower_roof(b, cx, cy, zt, w, d, wall, rs, 0)
     cw, cd, chh = w - 0.8, d - 0.8, 2 * T_FH * 0.9
     box(b, cx, cy, zt + 0.05, cw, cd, chh, wall)
     box(b, cx, cy, zt + 0.05 + 0.12, cw + 0.03, cd + 0.03, T_FH * 0.42, WIN_GLASS)
     box(b, cx, cy, zt + 0.05 + T_FH * 0.9 + 0.12, cw + 0.03, cd + 0.03, T_FH * 0.42, WIN_GLASS)
-    box(b, cx, cy, zt + 0.05 + chh, cw + 0.08, cd + 0.08, 0.06, T_ROOF)
+    if kind > 0.7:
+        hip_roof(b, cx, cy, zt + 0.05 + chh, cw + 0.3, cd + 0.3, 0.45 + 0.1 * min(cw, cd),
+                 GREY_TILE2 if r2.random() < 0.5 else DARK_TILE, ridge=0.3, curl=0.03, ridge_beam=False)
+    else:
+        box(b, cx, cy, zt + 0.05 + chh, cw + 0.08, cd + 0.08, 0.06, T_ROOF)
+        prism(b, cx, cy, zt + 0.11 + chh, 0.028, r2.uniform(0.5, 1.1), T_FRAME, n=6)
 
 def tower_podium(b, cx, cy, w, d, z0, glassy):
-    """裙楼：两层，通长的玻璃橱窗带，平顶。"""
+    """裙楼：两层，通长的玻璃橱窗带，平顶；屋顶一角是绿地。"""
     ph = 0.8
     box(b, cx, cy, z0, w, d, ph, T_GREY if glassy else T_WARM)
     box(b, cx, cy, z0 + 0.07, w + 0.04, d + 0.04, 0.27, WIN_GLASS)
@@ -1654,19 +1926,32 @@ def tower_podium(b, cx, cy, w, d, z0, glassy):
     box(b, cx, cy, z0 + ph, w + 0.07, d + 0.07, 0.05, T_ROOF)
 
 def lowrise(b, cx, cy, w, d, nf, z0, rs):
-    """多层楼：三到五层，窗带加窗间墙；一半是杭州常见的“平改坡”瓦顶，一半平顶。"""
+    """多层楼：三到五层，窗带加窗间墙；一半是杭州常见的"平改坡"瓦顶，一半平顶。
+    长的楼两头多半是实墙的山墙，一半的楼朝南挂阳台。rs 的取数和原来一样，新加的变化用 r2。"""
     wall = rs.choice((T_WARM, T_WARM, T_BEIGE, T_BRICK, FACADE2, T_GREY))
+    r2 = _r2(cx, cy, nf + 17)
     fh = 0.4
     H = nf * fh
     box(b, cx, cy, z0, w, d, H, wall)
-    for k in range(nf):
-        box(b, cx, cy, z0 + k * fh + 0.11, w + 0.03, d + 0.03, fh * 0.42, WIN_GLASS)
-    _face_cols(b, cx, cy, w, d, wall, 0.56, 0.2, 0.03, z0, z0 + H, True)
+    blank = r2.random() < 0.55 and w > 1.3 * d
+    balc = r2.random() < 0.5 and nf >= 4
+    _clad(b, cx, cy, w, d, z0, z0 + H, fh, wall, WIN_GLASS, sides=((1, 0, 1, 0) if blank else (1, 1, 1, 1)), pier=0.56, pw=0.2)
+    if blank:
+        for sg in (-1, 1):
+            box(b, cx + sg * (w / 2 - 0.02), cy, z0 + 0.3, 0.07, 0.16, H - 0.5, WIN_GLASS)
+    if balc:
+        n = 2 if w < 3.1 else 3
+        bw_ = w / n * 0.46
+        for j in range(n):
+            u = -w / 2 + (j + 0.5) * w / n
+            for k in range(nf):
+                box(b, cx + u, cy - d / 2 - 0.06, z0 + k * fh - 0.01, bw_, 0.18, fh * 0.42, BALCONY)
     if rs.random() < 0.5:
         hip_roof(b, cx, cy, z0 + H, w + 0.28, d + 0.28, 0.3, GREY_TILE2 if rs.random() < 0.5 else DARK_TILE, ridge=0.78, curl=0.02, ridge_beam=False)
     else:
         _tower_roof(b, cx, cy, z0 + H, w, d, wall, rs, 1)
 
+CITY_RECTS = []   # 现代城区各街区的范围 (cx, cy, 半宽, 半深)：街区的避让范围是一个大圆，补树时按实际的矩形算
 def city(x0s, y0s, x1s, y1s, floors=(5, 9), bw=5.0, bd=9.0, street=1.8, density=0.92):
     """湖滨老城后面的现代城区（一列街区）：沥青街道 + 铺装地块，街区分三种——
     行列式住宅（两三排带阳台的板楼）、写字楼（玻璃幕墙塔楼 + 裙楼 + 多层楼）、混合（竖窗带塔楼 + 多层楼 + 绿地），
@@ -1686,6 +1971,7 @@ def city(x0s, y0s, x1s, y1s, floors=(5, 9), bw=5.0, bd=9.0, street=1.8, density=
                 box(b, cx, cy, gz - 0.35, bw + street, bd + street, 0.4, ASPHALT)
                 box(b, cx, cy, gz + 0.05, bw - 0.8, bd - 0.8, 0.06, STONE)
                 keep(cx, cy, max(bw, bd) * 0.75)
+                CITY_RECTS.append((cx, cy, (bw + street) / 2, (bd + street) / 2))
                 z0 = gz + 0.11
                 lx, ly = bw / 2 - 0.55, bd / 2 - 0.6               # 地块内可建范围（半宽、半深）
                 kind = ("res", "office", "mix", "res", "mix", "office", "res")[n_blk % 7]
@@ -1743,7 +2029,7 @@ def city(x0s, y0s, x1s, y1s, floors=(5, 9), bw=5.0, bd=9.0, street=1.8, density=
             y += bd + street
         x += bw + street
     b.build()
-    print(f"[wl] city: blocks={n_blk}, towers={n_tw}, lowrise={n_low}, street trees={n_tree}")
+    print(f"[wl] city: blocks={n_blk}, towers={n_tw}, lowrise={n_low}, street trees={n_tree}, types={TOWER_N}")
 
 def pick(pairs):
     r = random.random()
@@ -1893,7 +2179,7 @@ def blocked_r(x, y, k=1.0):
 
 ROAD_PTS = []   # (x, y, ang)
 def road_seg(b, x, y, ang, L=1.3, W=0.95):
-    gz = max(ground(x + dx, y + dy) for dx in (-0.45, 0.45) for dy in (-0.45, 0.45))
+    gz = max(surface(x + dx, y + dy) for dx in (-0.45, 0.45) for dy in (-0.45, 0.45))
     rbox(b, x, y, gz - 0.10, L + 0.02, W + 0.26, 0.15, KERB, ang)     # 人行道
     rbox(b, x, y, gz - 0.10, L + 0.02, W, 0.14, ASPHALT, ang)         # 车道
     ROAD_PTS.append((x, y, ang, gz + 0.04))
@@ -1904,6 +2190,41 @@ def car(b, x, y, ang, z):
     L, W = random.uniform(0.16, 0.22), 0.085
     rbox(b, x, y, z, L, W, 0.05, m, ang)
     rbox(b, x - L * 0.05, y, z + 0.05, L * 0.55, W * 0.88, 0.04, GLASS, ang)
+
+def boulder(b, cx, cy, cz, rr, seed, mat=None):
+    """一块石头：圆角方块压扁、随机削几刀、表面略微起伏。用自己的随机数（seed）。"""
+    R_ = random.Random(seed)
+    n = 1 if WEB else 2
+    rad = (rr * R_.uniform(0.85, 1.3), rr * R_.uniform(0.65, 1.0), rr * R_.uniform(0.5, 0.85))
+    rot = mathutils.Euler((R_.uniform(-0.25, 0.25), R_.uniform(-0.2, 0.2), R_.uniform(0, math.pi))).to_matrix()
+    cuts = []
+    for _ in range(3):
+        u = mathutils.Vector((R_.uniform(-1, 1), R_.uniform(-1, 1), R_.uniform(-0.2, 1))).normalized()
+        cuts.append((u, R_.uniform(0.5, 0.82)))
+    idx, V, F = {}, [], []
+    def vid(i, j, k):
+        q = idx.get((i, j, k))
+        if q is None:
+            p = mathutils.Vector((2.0 * i / n - 1.0, 2.0 * j / n - 1.0, 2.0 * k / n - 1.0))
+            p /= (abs(p.x) ** 3.5 + abs(p.y) ** 3.5 + abs(p.z) ** 3.5) ** (1 / 3.5)
+            for (u, h) in cuts:
+                e = p.dot(u) - h
+                if e > 0:
+                    p -= u * e
+            p *= 1.0 + R_.uniform(-0.06, 0.06)
+            p = rot @ mathutils.Vector((p.x * rad[0], p.y * rad[1], p.z * rad[2]))
+            q = idx[(i, j, k)] = len(V)
+            V.append((cx + p.x, cy + p.y, cz + p.z))
+        return q
+    for a_ in range(n):
+        for b_ in range(n):
+            F.append((vid(n, a_, b_), vid(n, a_ + 1, b_), vid(n, a_ + 1, b_ + 1), vid(n, a_, b_ + 1)))
+            F.append((vid(0, a_, b_), vid(0, a_, b_ + 1), vid(0, a_ + 1, b_ + 1), vid(0, a_ + 1, b_)))
+            F.append((vid(a_, n, b_), vid(a_, n, b_ + 1), vid(a_ + 1, n, b_ + 1), vid(a_ + 1, n, b_)))
+            F.append((vid(a_, 0, b_), vid(a_ + 1, 0, b_), vid(a_ + 1, 0, b_ + 1), vid(a_, 0, b_ + 1)))
+            F.append((vid(a_, b_, n), vid(a_ + 1, b_, n), vid(a_ + 1, b_ + 1, n), vid(a_, b_ + 1, n)))
+            F.append((vid(a_, b_, 0), vid(a_, b_ + 1, 0), vid(a_ + 1, b_ + 1, 0), vid(a_ + 1, b_, 0)))
+    b.add(V, F, mat or ROCK)
 
 def ico_lite(*a, sub=1, **k):
     """小球（花、山岩）：网页导出时降到最低面数。先按原细分生成一遍，使随机数的消耗与成图一致，两边布局才相同。"""
@@ -2033,8 +2354,29 @@ def embankment():
     print(f"[wl] embankment segments={n_curb}, reed patches={n_reed}")
 
 # ----------------------------------------------------------------------------- 场景布置
+# 孤山上的殿、亭。建筑整体放大 1.4 倍以后位置没重排：平湖秋月的亭和旁边的殿、中山公园的门和它前面的殿、西泠印社和旁边的亭
+# 屋顶互相插在一起，临水一排的台基有两个角在水里。这里重新排开；每项是 (名字, 新位置, 原位置)，避让范围仍登记在原位置。
+GUSHAN = [("楼外楼", (0.8, 42.6), (2.0, 41.5)), ("文澜阁", (-8.0, 45.7), (-2.5, 45.5)), ("平湖秋月", (-5.3, 41.3), (-5.5, 41.2)),
+          ("孤山南殿", (-20.0, 42.0), (-8.5, 41.6)), ("西泠印社", (-16.0, 47.0), (-16.0, 47.0)), ("印社西殿", (-20.5, 46.0), (-20.5, 46.0)),
+          ("印社亭", (-11.6, 49.5), (-13.0, 48.5)), ("孤山西亭", (-25.0, 46.5), (-25.0, 46.5)), ("中山公园", (-14.0, 42.3), (-11.0, 43.0))]
+GUSHAN_SIZE = {"楼外楼": (4.2, 2.4), "文澜阁": (3.2, 2.0), "平湖秋月": 1.3, "孤山南殿": (3.0, 1.5), "西泠印社": (2.6, 1.6),
+               "印社西殿": (2.2, 1.4), "印社亭": 1.0, "孤山西亭": 1.0, "中山公园": (3.4, 1.8)}
+JINGCI = (9.8, -66.9, 11.6, 4.8)        # 净慈寺：中心和宽、深。原来在 (10, -70.5)、9 × 9，后半截压在南屏山的陡坡上
+def plan_sites():
+    """建地形之前先定好坡上建筑脚下的台地（地形网格要用）。不动随机数。"""
+    for (nm, (x, y), old) in GUSHAN:
+        s = GUSHAN_SIZE[nm]
+        if nm == "平湖秋月":
+            continue                                             # 水榭：台基本来就立在水里
+        hx, hy = ((s[0] * BS + 0.5) / 2, (s[1] * BS + 0.5) / 2) if isinstance(s, tuple) else (s * BS + 0.4, s * BS + 0.4)
+        pad_site(nm, x, y, hx, hy)
+    pad_site("曲院殿", -53.6, 37.6, (3.0 * BS + 0.5) / 2, (1.6 * BS + 0.5) / 2)
+    pad_site("净慈寺", JINGCI[0], JINGCI[1], JINGCI[2] / 2 + 0.3, JINGCI[3] / 2 + 0.3, frac=0.42, margin=0.2)
+    print(f"[wl] pads: { {k: (round(v, 2) if v is not None else None) for k, v in SITE_Z.items()} }")
+
 def build_scene():
     make_variants()
+    plan_sites()
     island()
 
     # ---- 苏堤（六桥）与白堤（锦带桥、断桥）
@@ -2052,15 +2394,24 @@ def build_scene():
 
     # ---- 孤山：楼外楼、平湖秋月、西泠印社、文澜阁、中山公园
     b = B("GuShan")
-    hall_jn(b, 2.0, 41.5, 4.2, 2.4, 1.3, double=True, stair=True)            # 楼外楼
-    hall_jn(b, -2.5, 45.5, 3.2, 2.0, 1.0)                                    # 文澜阁
-    pavilion_jn(b, -5.5, 41.2, 1.3, 0.9, n=6)                                # 平湖秋月水榭
-    hall_jn(b, -8.5, 41.6, 3.0, 1.5, 0.8, ridge=0.8)
-    hall_jn(b, -16.0, 47.0, 2.6, 1.6, 0.9)                                   # 西泠印社
-    hall_jn(b, -20.5, 46.0, 2.2, 1.4, 0.8)
-    pavilion_jn(b, -13.0, 48.5, 1.0, 0.85, n=4)
-    pavilion_jn(b, -25.0, 46.5, 1.0, 0.8, n=6)
-    hall_jn(b, -11.0, 43.0, 3.4, 1.8, 1.0, roof=DARK_TILE, wall=YELLOW_WALL)  # 中山公园门
+    GP = {nm: (new, old) for (nm, new, old) in GUSHAN}
+    def g_hall(nm, w, d, h, **kw):
+        (x, y), (ox, oy) = GP[nm]
+        hall_jn(b, x, y, w, d, h, z0=SITE_Z.get(nm), kz=(ox, oy, max(w, d) * BS * 0.7 + 0.5), name=nm, **kw)
+        CLEAR.append((x - w * BS / 2 - 0.9, y - d * BS / 2 - 0.9, x + w * BS / 2 + 0.9, y + d * BS / 2 + 0.9))
+    def g_pav(nm, r, h, **kw):
+        (x, y), (ox, oy) = GP[nm]
+        pavilion_jn(b, x, y, r, h, z0=SITE_Z.get(nm), kz=(ox, oy, r * BS + 0.8), name=nm, **kw)
+        CLEAR.append((x - r * BS - 1.0, y - r * BS - 1.0, x + r * BS + 1.0, y + r * BS + 1.0))
+    g_hall("楼外楼", 4.2, 2.4, 1.3, double=True, stair=True)
+    g_hall("文澜阁", 3.2, 2.0, 1.0)
+    g_pav("平湖秋月", 1.3, 0.9, n=6)                                          # 水榭
+    g_hall("孤山南殿", 3.0, 1.5, 0.8, ridge=0.8)
+    g_hall("西泠印社", 2.6, 1.6, 0.9)
+    g_hall("印社西殿", 2.2, 1.4, 0.8)
+    g_pav("印社亭", 1.0, 0.85, n=4)
+    g_pav("孤山西亭", 1.0, 0.8, n=6)
+    g_hall("中山公园", 3.4, 1.8, 1.0, roof=DARK_TILE, wall=YELLOW_WALL)       # 中山公园门
     b.build()
     for i in range(34):
         x, y = random.uniform(-32, 1), random.uniform(41, 51)
@@ -2115,15 +2466,19 @@ def build_scene():
     hall_jn(b, -19.5, -64.0, 3.2, 1.8, 0.9)
     hall_jn(b, -3.5, -65.8, 3.6, 2.0, 1.0, double=True)
     pavilion_jn(b, 18.0, -62.6, 1.1, 0.85, n=6)
-    compound(b, 10.0, -70.5, 9.0, 9.0, YELLOW_WALL, nh=3)                     # 净慈寺（黄墙）
+    # 净慈寺（黄墙）：挪到南屏山脚下湖边的平地上，三座殿并排、门朝北对着湖；脚下垫一块台地
+    _compound_old_keeps(10.0, -70.5, 9.0, 9.0, 3)
+    compound(b, JINGCI[0], JINGCI[1], JINGCI[2], JINGCI[3], YELLOW_WALL, [(3.8, 1.9, 2.0, True)], face=1,
+             z0=SITE_Z.get("净慈寺"), side=(1.8, 1.5, 1.1), tag="净慈寺")
     arch_bridge(b, (36.2, -59.3), (44.2, -58.6), 1.6, 0.34, 0.7)              # 长桥：横跨东南角的小港汊口
     SHORE_LINES.append(([(36.2, -59.3), (44.2, -58.6)], 0.8))
     keep(40.2, -59.0, 4.6)
     pavilion_jn(b, 47.0, -57.6, 1.2, 0.9, n=6)
-    hall_jn(b, -24.5, -66.0, 3.0, 1.8, 0.9)                                  # 花港观鱼一带
+    KH = lambda x, y, w, d: (x, y, max(w, d) * BS * 0.7 + 0.5)               # 挪了一点位置的殿：避让范围登记在原处
+    hall_jn(b, -24.9, -66.2, 3.0, 1.8, 0.9, kz=KH(-24.5, -66.0, 3.0, 1.8))    # 花港观鱼一带（原来和东边的殿屋檐相碰）
     pavilion_jn(b, -46.5, -54.7, 1.2, 0.9, n=6)
     pavilion_jn(b, -13.4, -57.6, 1.2, 0.9, n=6, double=True)                 # 南岸岬头的亭
-    hall_jn(b, -50.8, -51.6, 2.8, 1.6, 0.9)
+    hall_jn(b, -51.0, -51.3, 2.8, 1.6, 0.9, kz=KH(-50.8, -51.6, 2.8, 1.6))
     b.build()
 
     # ---- 北岸：保俶塔（宝石山）、岳王庙、曲院风荷、断桥残雪
@@ -2132,9 +2487,11 @@ def build_scene():
     pagoda(b, 16.0, 76.5, zb, 7, 0.9, 0.8, shrink=0.93, body=GREYBRICK, roof=DARK_TILE, eave=0.38, slim=True)
     hall_jn(b, 27.5, 65.4, 3.0, 1.8, 0.9)
     hall_jn(b, -34.6, 60.6, 3.2, 1.8, 1.0, double=True)
-    compound(b, -44.0, 64.0, 7.0, 7.0, RED_WALL, nh=2)                        # 岳王庙（红墙）
+    _compound_old_keeps(-44.0, 64.0, 7.0, 7.0, 2)
+    compound(b, -44.0, 64.0, 7.0, 7.0, RED_WALL, [(3.6, 1.5, 1.1, False), (4.2, 1.6, 1.6, True)], tag="岳王庙")   # 岳王庙（红墙）
     pavilion_jn(b, -49.6, 33.8, 1.3, 0.95, n=6, double=True)                  # 曲院风荷
-    hall_jn(b, -53.2, 36.9, 3.0, 1.6, 0.9)
+    hall_jn(b, -53.6, 37.6, 3.0, 1.6, 0.9, z0=SITE_Z.get("曲院殿"), kz=(-53.2, 36.9, 3.0 * BS * 0.7 + 0.5), name="曲院殿")
+    CLEAR.append((-53.6 - 3.0, 37.6 - 2.1, -53.6 + 3.0, 37.6 + 2.1))
     zigzag(b, [(-50.0, 31.6), (-50.0, 29.0), (-47.5, 29.0), (-47.5, 26.0), (-45.0, 26.0), (-45.0, 23.0)])
     pavilion_jn(b, 37.2, 58.6, 1.1, 0.85, n=4)                                # 断桥残雪
     hall_jn(b, 10.0, 66.0, 3.2, 1.8, 0.9)
@@ -2156,7 +2513,8 @@ def build_scene():
     box(b, 55.8, -6.0, -0.4, 2.6, 0.9, 0.8, GRANITE)
     pavilion_jn(b, 54.0, -6.0, 1.5, 1.05, n=6, z0=0.4, double=True)          # 集贤亭
     pavilion_jn(b, 49.2, -41.4, 1.3, 0.95, n=6, double=True)                  # 柳浪闻莺
-    compound(b, 63.0, -32.0, 7.0, 6.0, WHITE_WALL, nh=2)                      # 钱王祠
+    _compound_old_keeps(63.0, -32.0, 7.0, 6.0, 2)
+    compound(b, 63.0, -32.0, 7.0, 6.0, WHITE_WALL, [(4.0, 1.9, 1.6, True)], tag="钱王祠")                        # 钱王祠
     hall_jn(b, 61.5, 12.0, 4.0, 2.2, 1.2, double=True, stair=True)
     hall_jn(b, 61.0, 30.0, 3.2, 1.8, 1.0)
     hall_jn(b, 62.0, -14.0, 3.2, 1.8, 1.0)
@@ -2165,7 +2523,7 @@ def build_scene():
     s = 0.0
     while s < L_e:
         x, y, dx, dy = P_e(s)
-        rbox(b, x, y, ground(x, y) - 0.02, 1.6, 0.9, 0.05, STONE, math.atan2(dy, dx))
+        rbox(b, x, y, surface(x, y) - 0.02, 1.6, 0.9, 0.05, STONE, math.atan2(dy, dx))
         s += 1.5
     b.build()
     town(60.5, -62, 68.6, 62, bw=6.6, bd=9.0, street=2.0, density=0.95, flat_x=64.0)   # 湖滨老城（一列街区）
@@ -2283,13 +2641,25 @@ def build_scene():
             x += 0.9
         y += 0.9
     # 林窗岩石（成堆的山岩）
-    b = B("HillRocks")
+    # 原来每块石头是一个压扁的小球，一堆石头就是一把圆球。旧的照原样走一遍（只为了随机数的消耗不变，几何丢掉），
+    # 新的是有棱有面的石块：压扁的圆角方块随机削几刀，大小悬殊，半埋在地里；用自己的随机数
+    mb = B("Muted")
     for (rx, ry) in ROCKS[:420]:
         gz = ground(rx, ry)
         for k in range(random.randint(2, 4)):
             r = random.uniform(0.25, 0.6)
             v, f = ico_lite(rx + random.uniform(-0.5, 0.5), ry + random.uniform(-0.5, 0.5), gz + r * 0.25, r, sub=1, squash=0.6, jit=0.25)
-            b.add(v, f, ROCK)
+            mb.add(v, f, ROCK)
+    b = B("HillRocks")
+    rr_ = random.Random(5107)
+    for (rx, ry) in ROCKS[:420]:
+        big = rr_.uniform(0.45, 0.95)
+        boulder(b, rx, ry, surface(rx, ry) + 0.1 * big, big, rr_.randrange(1 << 30))
+        for k in range(rr_.randint(2, 5)):
+            r = rr_.uniform(0.14, 0.42)
+            a, dd = rr_.uniform(0, 6.28), big * 0.6 + r * 0.4 + rr_.uniform(0.0, 0.7)
+            px, py = rx + dd * math.cos(a), ry + dd * math.sin(a)
+            boulder(b, px, py, surface(px, py) + 0.12 * r, r, rr_.randrange(1 << 30))
     b.build()
     # 上山小径与山顶亭（西山、南屏山）
     for (pts, top) in ((([(-60.5, 5.5), (-63.5, 8.0), (-66.5, 6.5), (-69.0, 10.0), (-72.5, 8.5)], True)),
@@ -2344,11 +2714,73 @@ def build_scene():
         z, k = terrain(x, y)
         if k == 'land' and z < 2.5 and -14 < lake_depth(x, y) < -0.8 and random.random() < 0.7:
             plant("bush", x, y, random.uniform(0.9, 1.6))
+    # ---- 外圈和城外的空草地：补成疏密不一的林带。
+    # 平地上撒树的几处都把范围限在岛缘以内 5% 以外不种（怕树悬出切面），结果沿东岸、南岸的边缘留下一圈四五个单位宽的光草皮，
+    # 城区东南角还有一大片什么都没有的草地。树干只要在岛缘以内就不会悬空，树冠探出一点没关系。
+    # 放在所有种植之后，用自己的随机数状态；离已有的树、建筑和路太近的地方不种。
+    st = random.getstate(); random.seed(8101)
+    cell = {}
+    for (px, py, o) in PLANT_REG:
+        if o is not None:
+            cell.setdefault((int(px // 1.5), int(py // 1.5)), []).append((px, py))
+    def crowded(x, y, r):
+        ci, cj = int(x // 1.5), int(y // 1.5)
+        return any(math.hypot(x - px, y - py) < r for i in (-1, 0, 1) for j in (-1, 0, 1) for (px, py) in cell.get((ci + i, cj + j), ()))
+    # 街区登记的避让范围是一个半径六七个单位的圆，把街区东边一直到岛缘的草地全挡住了：街区按实际的矩形算，别的照旧
+    cset = set((round(c[0], 3), round(c[1], 3)) for c in CITY_RECTS)
+    kz_ = [(kx, ky, kr * 1.25) for (kx, ky, kr) in KEEP if (round(kx, 3), round(ky, 3)) not in cset]
+    def taken(x, y):
+        if any(abs(x - c[0]) < c[2] + 0.45 and abs(y - c[1]) < c[3] + 0.45 for c in CITY_RECTS):
+            return True
+        return any(math.hypot(x - kx, y - ky) < kr for (kx, ky, kr) in kz_)
+    n_rim = 0
+    y = y0 + 0.7
+    while y < y1 - 0.7:
+        x = x0 + 0.7
+        while x < x1 - 0.7:
+            xx, yy = x + random.uniform(-0.4, 0.4), y + random.uniform(-0.4, 0.4)
+            r1, r2, r3 = random.random(), random.random(), random.uniform(1.1, 1.8)
+            rho = isl_rho(xx, yy)[0]
+            x += 0.85
+            if rho < 0.80 or rho > 0.972:
+                continue
+            z, k = terrain(xx, yy)
+            if k != 'land' or z > 1.6 or lake_depth(xx, yy) > -3.0 or taken(xx, yy):
+                continue
+            clump = smooth01((fbm(xx * 0.085 + 31.0, yy * 0.085 + 17.0, 3) - 0.40) / 0.22)      # 一丛一丛的，丛与丛之间留出草地
+            belt = smooth01((rho - 0.925) / 0.02)                                              # 贴着岛缘的一圈更密
+            dens = (0.10 + 0.55 * clump) * (0.55 + 0.45 * belt) + 0.25 * belt
+            if r1 > dens or crowded(xx, yy, 1.0):
+                continue
+            kind = pick([("tree", 0.46), ("ginkgo", 0.13), ("maple", 0.09), ("pine", 0.14), ("willow", 0.06), ("bush", 0.12)])
+            plant(kind, xx, yy, r3 if kind != "bush" else 1.0 + 0.8 * r2)
+            cell.setdefault((int(xx // 1.5), int(yy // 1.5)), []).append((xx, yy))
+            n_rim += 1
+        y += 0.85
+    random.setstate(st)
+    print(f"[wl] rim / open-lawn trees added: {n_rim}")
+    clear_plants()
     print(f"[wl] hill trees={cnt}, plants total={N_PLANTS}")
     # 自检：禁区圆心落在水里的（岛上的不算）。应当只有集贤亭、码头、桥这些本来就在水上的东西
     wet = [(round(kx, 1), round(ky, 1), round(lake_depth(kx, ky), 1)) for (kx, ky, kr) in KEEP
            if kr >= 1.0 and lake_depth(kx, ky) > -0.3 and island_z(kx, ky) is None]
     print(f"[wl] keep zones centred in water: {wet}")
+    # 自检：屋顶互相穿插的殿、亭；台基有角落在水里的
+    ov = []
+    for i in range(len(FOOT)):
+        for j in range(i + 1, len(FOOT)):
+            a, c = FOOT[i], FOOT[j]
+            ox, oy = (a[3] + c[3]) - abs(a[1] - c[1]), (a[4] + c[4]) - abs(a[2] - c[2])
+            if ox > 0.05 and oy > 0.05:
+                ov.append((f"{a[0]}({a[1]:.1f},{a[2]:.1f})", f"{c[0]}({c[1]:.1f},{c[2]:.1f})", round(min(ox, oy), 2)))
+    print(f"[wl] roofs overlapping ({len(ov)}): {ov}")
+    wetp = []
+    for (nm, cx_, cy_, rx_, ry_, px_, py_) in FOOT:
+        wc = [(sx, sy) for sx in (-1, 1) for sy in (-1, 1)
+              if lake_depth(cx_ + sx * px_, cy_ + sy * py_) > 0.3 and (island_z(cx_ + sx * px_, cy_ + sy * py_) or (0, 'water'))[1] != 'land']
+        if wc:
+            wetp.append((f"{nm}({cx_:.1f},{cy_:.1f})", len(wc)))
+    print(f"[wl] platforms with corners in water ({len(wetp)}): {wetp}")
 
 # ----------------------------------------------------------------------------- 相机 / 灯光 / 雾 / 背景
 def setup_camera_lights():
@@ -2592,6 +3024,9 @@ t0 = time.time()
 build_scene()
 setup_camera_lights()
 print(f"[wl] scene built in {time.time() - t0:.1f}s, objects={len(COL.objects)}")
+if "--check" in argv:                  # 只建场景、看自检的几行日志，不渲染
+    sys.stdout.flush()
+    os._exit(0)
 if WEB:
     # 网页版：导出 glb + scene.json（见 tools/diorama_export.py）；树木为实例数据，网页里用卡片树
     sys.path.insert(0, os.path.normpath(os.path.join(HERE, "..", "tools")))
@@ -2621,7 +3056,7 @@ if WEB:
         # 网页版的光照比成图亮：楼面不压色，向阳面是一片白（黄鹤楼的 Facade 同理）
         "mat": {"TowerWarm": {"tint": [0.55, 0.55, 0.55]}, "TowerBeige": {"tint": [0.6, 0.6, 0.6]}, "Balcony": {"tint": [0.55, 0.55, 0.55]},
                 "TowerBrick": {"tint": [0.7, 0.7, 0.7]}, "TowerGrey": {"tint": [0.7, 0.7, 0.7]}, "TowerFrame": {"tint": [0.7, 0.7, 0.7]}},
-        "plants": PLANTS, "plant_kinds": {k: len(v) for k, v in LIB_TREES.items()},
+        "plants": [q for q in PLANTS if q is not None], "plant_kinds": {k: len(v) for k, v in LIB_TREES.items()},
         "plant_src": {"peach": "willow", "maple": "tree", "ginkgo": "tree"},
         "plant_tint": {"peach": "rgba(245,150,175,0.72)", "maple": "rgba(160,62,28,0.66)", "ginkgo": "rgba(212,164,52,0.68)"}, "plant_billboard": True,
         "plant_light": {"sunGain": 0.66, "ambSky": [0.31, 0.36, 0.37], "ambGround": [0.127, 0.15, 0.115], "sat": 0.6, "ao": 0.45}})
